@@ -1,0 +1,14 @@
+.toolchain/
+build/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.class
+*.dex
+*.apk
+*.sqsh
+*.zst
+*.subpqc02
+*.png
+*.tmp
