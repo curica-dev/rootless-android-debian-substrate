@@ -1,0 +1,41 @@
+[project]
+app_id          = "dev.substrate.debian"
+version_name    = "1.0.0"
+version_code    = 10000
+min_sdk         = 28
+target_sdk      = 37
+
+[toolchain]
+zig_version     = "0.17.1"
+zig_minisign_pk = "RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U"
+ndk_release     = "r29"
+ndk_api_level   = 28
+aapt2_version   = "9.5.1-16666295"
+r8_version      = "9.3.28"
+apksig_version  = "9.5.0"
+min_jdk_major   = 24
+linux_um_ver    = "7.3.8"
+debian_suite    = "trixie"
+
+[crypto.pqc]
+manifest_format      = "SUBPQC02"
+boot_domain_ctx      = "SUBSTRATE-MD-1.0-BOOT-MANIFEST-V1"
+verity_block_bytes   = 4096
+apk_v32_block_id     = "0x70e1c89f"
+legacy_v3_keystore   = ".toolchain/keys/substrate_legacy_p384.p12"
+hybrid_ec_keystore   = ".toolchain/keys/substrate_hybrid_p384.p12"
+hybrid_pqc_keystore  = ".toolchain/keys/substrate_hybrid_mldsa87.p12"
+max_keystore_aliases = 16
+
+[governance]
+uml_vcpus_low_ram    = 2      # vCPU 0 = UI/Audio RT Shield; vCPU 1 = Elastic Work
+uml_vcpus_standard   = 4      # vCPU 0 = UI/Audio RT Shield; vCPUs 1..3 = Elastic Work
+host_headroom_ratio  = 0.92   # 8% safety margin below host cgroup memory.high
+per_app_max_ratio    = 0.65   # Per-app leaf cgroup ceiling inside apps.slice
+page_report_sec      = 2      # FALLOC_FL_PUNCH_HOLE free-page return cadence
+fuse_rpc_timeout_ms  = 250    # Hard deadline on synchronous /android status reads
+fuse_stall_abort_sec = 5      # Heartbeat-verified /sys/fs/fuse/*/abort recovery
+max_native_no_adb    = 20     # Host semaphore cap under 32-process Phantom limit
+psi_stage1_some_us   = 50000  # 50 ms / 1 s window (20 ms margin under 70 ms lmkd)
+psi_stage2_some_us   = 150000 # 150 ms / 1 s window -> active reclaim & freeze
+psi_stage3_full_us   = 80000  # 80 ms / 1 s full stall -> surgical leaf cgroup.kill
