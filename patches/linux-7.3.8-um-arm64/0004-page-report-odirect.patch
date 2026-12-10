@@ -1,0 +1,398 @@
+diff -Naur a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
+--- a/arch/um/drivers/ubd_kern.c	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/drivers/ubd_kern.c	2026-12-10 22:27:29.147647823 +0000
+@@ -62,6 +62,8 @@
+ 	unsigned long long offset;
+ 	int sectorsize;
+ 	int error;
++	unsigned char use_direct;
++	unsigned char use_fadv;
+ 
+ 	int desc_cnt;
+ 	/* io_desc has to be the last element of the struct */
+@@ -153,6 +155,8 @@
+ 	unsigned shared:1;
+ 	unsigned no_cow:1;
+ 	unsigned no_trim:1;
++	unsigned use_direct:1;
++	unsigned fadv_dontneed:1;
+ 	struct cow cow;
+ 	struct platform_device pdev;
+ 	struct gendisk *disk;
+@@ -601,15 +605,16 @@
+ static int open_ubd_file(char *file, struct openflags *openflags, int shared,
+ 		  char **backing_file_out, int *bitmap_offset_out,
+ 		  unsigned long *bitmap_len_out, int *data_offset_out,
+-		  int *create_cow_out)
++		  int *create_cow_out, int *using_direct_out)
+ {
+ 	time64_t mtime;
+ 	unsigned long long size;
+ 	__u32 version, align;
+ 	char *backing_file;
+ 	int fd, err, sectorsize, asked_switch, mode = 0644;
++	int direct = 0;
+ 
+-	fd = os_open_file(file, *openflags, mode);
++	fd = os_open_file_direct(file, *openflags, mode, &direct);
+ 	if (fd < 0) {
+ 		if ((fd == -ENOENT) && (create_cow_out != NULL))
+ 			*create_cow_out = 1;
+@@ -617,10 +622,12 @@
+ 		    ((fd != -EROFS) && (fd != -EACCES)))
+ 			return fd;
+ 		openflags->w = 0;
+-		fd = os_open_file(file, *openflags, mode);
++		fd = os_open_file_direct(file, *openflags, mode, &direct);
+ 		if (fd < 0)
+ 			return fd;
+ 	}
++	if (using_direct_out)
++		*using_direct_out = direct;
+ 
+ 	if (shared)
+ 		printk(KERN_INFO "Not locking \"%s\" on the host\n", file);
+@@ -685,7 +692,7 @@
+ 	int err, fd;
+ 
+ 	flags.c = 1;
+-	fd = open_ubd_file(cow_file, &flags, 0, NULL, NULL, NULL, NULL, NULL);
++	fd = open_ubd_file(cow_file, &flags, 0, NULL, NULL, NULL, NULL, NULL, NULL);
+ 	if (fd < 0) {
+ 		err = fd;
+ 		printk(KERN_ERR "Open of COW file '%s' failed, errno = %d\n",
+@@ -719,7 +726,7 @@
+ 	struct openflags flags;
+ 	char **back_ptr;
+ 	int err, create_cow, *create_ptr;
+-	int fd;
++	int fd, direct = 0;
+ 
+ 	ubd_dev->openflags = ubd_dev->boot_openflags;
+ 	create_cow = 0;
+@@ -729,7 +736,7 @@
+ 	fd = open_ubd_file(ubd_dev->file, &ubd_dev->openflags, ubd_dev->shared,
+ 				back_ptr, &ubd_dev->cow.bitmap_offset,
+ 				&ubd_dev->cow.bitmap_len, &ubd_dev->cow.data_offset,
+-				create_ptr);
++				create_ptr, &direct);
+ 
+ 	if((fd == -ENOENT) && create_cow){
+ 		fd = create_cow_file(ubd_dev->file, ubd_dev->cow.file,
+@@ -749,6 +756,11 @@
+ 		return fd;
+ 	}
+ 	ubd_dev->fd = fd;
++	ubd_dev->use_direct = direct ? 1 : 0;
++	ubd_dev->fadv_dontneed = direct ? 0 : 1;
++	if (ubd_dev->fadv_dontneed)
++		printk(KERN_INFO "ubd: O_DIRECT rejected on \"%s\"; using POSIX_FADV_DONTNEED FBE fallback\n",
++		       ubd_dev->file);
+ 
+ 	if(ubd_dev->cow.file != NULL){
+ 		err = -ENOMEM;
+@@ -767,7 +779,7 @@
+ 		flags = ubd_dev->openflags;
+ 		flags.w = 0;
+ 		err = open_ubd_file(ubd_dev->cow.file, &flags, ubd_dev->shared, NULL,
+-				    NULL, NULL, NULL, NULL);
++				    NULL, NULL, NULL, NULL, NULL);
+ 		if(err < 0) goto error;
+ 		ubd_dev->cow.fd = err;
+ 	}
+@@ -843,7 +855,8 @@
+ 	if (ubd_dev->cow.file)
+ 		lim.max_hw_sectors = 8 * sizeof(long);
+ 	if (!ubd_dev->no_trim) {
+-		lim.max_hw_discard_sectors = UBD_MAX_REQUEST;
++		lim.discard_granularity = PAGE_SIZE;
++		lim.max_hw_discard_sectors = ubd_dev->cow.file ? UBD_MAX_REQUEST : 8192;
+ 		lim.max_write_zeroes_sectors = UBD_MAX_REQUEST;
+ 	}
+ 
+@@ -1240,6 +1253,8 @@
+ 		io_req->fds[0] = dev->fd;
+ 	io_req->error = 0;
+ 	io_req->sectorsize = SECTOR_SIZE;
++	io_req->use_direct = dev->use_direct;
++	io_req->use_fadv = dev->fadv_dontneed;
+ 	io_req->fds[1] = dev->fd;
+ 	io_req->offset = (u64) blk_rq_pos(req) << SECTOR_SHIFT;
+ 	io_req->offsets[0] = 0;
+@@ -1441,19 +1456,36 @@
+ 				buf = &buf[n];
+ 				len -= n;
+ 				n = os_pread_file(req->fds[bit], buf, len, off);
++				if (n == -EINVAL && req->use_direct) {
++					os_clear_fd_direct(req->fds[bit]);
++					req->use_direct = 0;
++					req->use_fadv = 1;
++					n = os_pread_file(req->fds[bit], buf, len, off);
++				}
+ 				if (n < 0) {
+ 					req->error = map_error(-n);
+ 					return;
+ 				}
+ 			} while((n < len) && (n != 0));
+ 			if (n < len) memset(&buf[n], 0, len - n);
++			if (req->use_fadv)
++				os_fadvise_dontneed(req->fds[bit], off,
++						    (end - start) * req->sectorsize);
+ 			break;
+ 		case REQ_OP_WRITE:
+ 			n = os_pwrite_file(req->fds[bit], buf, len, off);
++			if (n == -EINVAL && req->use_direct) {
++				os_clear_fd_direct(req->fds[bit]);
++				req->use_direct = 0;
++				req->use_fadv = 1;
++				n = os_pwrite_file(req->fds[bit], buf, len, off);
++			}
+ 			if(n != len){
+ 				req->error = map_error(-n);
+ 				return;
+ 			}
++			if (req->use_fadv)
++				os_fadvise_dontneed(req->fds[bit], off, len);
+ 			break;
+ 		case REQ_OP_DISCARD:
+ 			n = os_falloc_punch(req->fds[bit], off, len);
+@@ -1461,6 +1493,8 @@
+ 				req->error = map_error(-n);
+ 				return;
+ 			}
++			if (req->use_fadv)
++				os_fadvise_dontneed(req->fds[bit], off, len);
+ 			break;
+ 		case REQ_OP_WRITE_ZEROES:
+ 			n = os_falloc_zeroes(req->fds[bit], off, len);
+diff -Naur a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
+--- a/arch/um/include/shared/os.h	2026-12-10 22:25:48.272658382 +0000
++++ b/arch/um/include/shared/os.h	2026-12-10 22:27:29.146943871 +0000
+@@ -71,6 +71,7 @@
+ 	unsigned int a : 1;	/* O_APPEND */
+ 	unsigned int e : 1;	/* O_EXCL */
+ 	unsigned int cl : 1;    /* FD_CLOEXEC */
++	unsigned int d : 1;	/* O_DIRECT */
+ };
+ 
+ #define OPENFLAGS() ((struct openflags) { .r = 0, .w = 0, .s = 0, .c = 0, \
+@@ -136,6 +137,12 @@
+ 	return flags;
+ }
+ 
++static inline struct openflags of_direct(struct openflags flags)
++{
++	flags.d = 1;
++	return flags;
++}
++
+ /* file.c */
+ extern int os_stat_file(const char *file_name, struct uml_stat *buf);
+ extern int os_stat_fd(const int fd, struct uml_stat *buf);
+@@ -147,6 +154,10 @@
+ 
+ extern int os_seek_file(int fd, unsigned long long offset);
+ extern int os_open_file(const char *file, struct openflags flags, int mode);
++extern int os_open_file_direct(const char *file, struct openflags flags, int mode,
++			       int *using_direct);
++extern int os_clear_fd_direct(int fd);
++extern int os_fadvise_dontneed(int fd, unsigned long long offset, unsigned long len);
+ extern int os_read_file(int fd, void *buf, int len);
+ extern int os_write_file(int fd, const void *buf, int count);
+ extern int os_sync_file(int fd);
+diff -Naur a/arch/um/Kconfig b/arch/um/Kconfig
+--- a/arch/um/Kconfig	2026-12-10 22:26:22.385012381 +0000
++++ b/arch/um/Kconfig	2026-12-10 22:27:29.146587210 +0000
+@@ -45,6 +45,7 @@
+ 	select THREAD_INFO_IN_TASK
+ 	select SPARSE_IRQ
+ 	select MMU_GATHER_RCU_TABLE_FREE
++	select PAGE_REPORTING
+ 
+ config MMU
+ 	bool
+diff -Naur a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
+--- a/arch/um/kernel/physmem.c	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/kernel/physmem.c	2026-12-10 22:27:29.148244850 +0000
+@@ -6,7 +6,10 @@
+ #include <linux/module.h>
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
++#include <linux/page_reporting.h>
+ #include <linux/pfn.h>
++#include <linux/proc_fs.h>
++#include <linux/scatterlist.h>
+ #include <asm/page.h>
+ #include <asm/sections.h>
+ #include <as-layout.h>
+@@ -127,3 +130,57 @@
+ "    be more, and the excess, if it's ever used, will just be swapped out.\n"
+ "	Example: mem=64M\n\n"
+ );
++
++#ifdef CONFIG_PAGE_REPORTING
++#define UML_PAGE_REPORT_MIN_BYTES (128UL * 1024UL)
++#define UML_PAGE_REPORT_ORDER     5 /* 4 KB << 5 = 128 KB */
++
++extern void page_reporting_trigger_now(void);
++
++static int uml_page_report_cb(struct page_reporting_dev_info *prdev,
++			      struct scatterlist *sgl, unsigned int nents)
++{
++	struct scatterlist *sg;
++	unsigned int i;
++
++	if (physmem_fd < 0)
++		return 0;
++
++	for_each_sg(sgl, sg, nents, i) {
++		if (sg->length < UML_PAGE_REPORT_MIN_BYTES)
++			continue;
++		os_falloc_punch(physmem_fd,
++				(unsigned long long)page_to_phys(sg_page(sg)),
++				(int)sg->length);
++	}
++	return 0;
++}
++
++static struct page_reporting_dev_info uml_prdev = {
++	.report = uml_page_report_cb,
++	.order = UML_PAGE_REPORT_ORDER,
++	.capacity = PAGE_REPORTING_CAPACITY,
++};
++
++static ssize_t uml_balloon_punch_write(struct file *file,
++				       const char __user *buf,
++				       size_t count, loff_t *ppos)
++{
++	page_reporting_trigger_now();
++	return count;
++}
++
++static const struct proc_ops uml_balloon_proc_ops = {
++	.proc_write = uml_balloon_punch_write,
++};
++
++static int __init uml_page_reporting_init(void)
++{
++	int rc = page_reporting_register(&uml_prdev);
++	if (rc)
++		pr_warn("uml: page_reporting_register failed (%d)\n", rc);
++	proc_create("uml_balloon_punch", 0200, NULL, &uml_balloon_proc_ops);
++	return 0;
++}
++late_initcall(uml_page_reporting_init);
++#endif
+diff -Naur a/arch/um/os-Linux/file.c b/arch/um/os-Linux/file.c
+--- a/arch/um/os-Linux/file.c	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/os-Linux/file.c	2026-12-10 22:27:29.147125743 +0000
+@@ -184,6 +184,8 @@
+ 		f |= O_EXCL;
+ 	if (flags.a)
+ 		f |= O_APPEND;
++	if (flags.d)
++		f |= O_DIRECT;
+ 
+ 	fd = open64(file, f, mode);
+ 	if (fd < 0)
+@@ -198,6 +200,54 @@
+ 	return fd;
+ }
+ 
++int os_open_file_direct(const char *file, struct openflags flags, int mode,
++			int *using_direct)
++{
++	int fd;
++
++	flags.d = 1;
++	fd = os_open_file(file, flags, mode);
++	if (fd >= 0) {
++		if (using_direct)
++			*using_direct = 1;
++		return fd;
++	}
++
++	/*
++	 * Host Android FBE wrapfs/sdcardfs/tmpfs may reject O_DIRECT with EINVAL.
++	 * Fall back cleanly to buffered fd + post-I/O POSIX_FADV_DONTNEED.
++	 */
++	if (fd == -EINVAL) {
++		flags.d = 0;
++		fd = os_open_file(file, flags, mode);
++		if (fd >= 0 && using_direct)
++			*using_direct = 0;
++	} else if (using_direct) {
++		*using_direct = 0;
++	}
++	return fd;
++}
++
++int os_clear_fd_direct(int fd)
++{
++	int fl = fcntl(fd, F_GETFL);
++
++	if (fl < 0)
++		return -errno;
++	if (fl & O_DIRECT) {
++		if (fcntl(fd, F_SETFL, fl & ~O_DIRECT) < 0)
++			return -errno;
++	}
++	return 0;
++}
++
++int os_fadvise_dontneed(int fd, unsigned long long offset, unsigned long len)
++{
++	int rc = posix_fadvise64(fd, (off64_t)offset, (off64_t)len,
++				 POSIX_FADV_DONTNEED);
++	return rc ? -rc : 0;
++}
++
+ int os_connect_socket(const char *name)
+ {
+ 	struct sockaddr_un sock;
+diff -Naur a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
+--- a/arch/um/os-Linux/mem.c	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/os-Linux/mem.c	2026-12-10 22:27:29.147922049 +0000
+@@ -209,10 +209,21 @@
+ 	return fd;
+ }
+ 
++#ifndef MFD_CLOEXEC
++#define MFD_CLOEXEC 0x0001U
++#endif
++
+ int __init create_mem_file(unsigned long long len)
+ {
+ 	int err, fd;
+ 
++	fd = memfd_create("uml-physmem", MFD_CLOEXEC);
++	if (fd >= 0) {
++		if (ftruncate64(fd, (off64_t)len) == 0)
++			return fd;
++		close(fd);
++	}
++
+ 	fd = create_tmp_file(len);
+ 
+ 	err = os_set_exec_close(fd);
+diff -Naur a/mm/page_reporting.c b/mm/page_reporting.c
+--- a/mm/page_reporting.c	2026-12-06 00:19:17.000000000 +0000
++++ b/mm/page_reporting.c	2026-12-10 22:27:29.148100628 +0000
+@@ -427,3 +427,17 @@
+ 	mutex_unlock(&page_reporting_mutex);
+ }
+ EXPORT_SYMBOL_GPL(page_reporting_unregister);
++
++void page_reporting_trigger_now(void)
++{
++	struct page_reporting_dev_info *prdev;
++
++	rcu_read_lock();
++	prdev = rcu_dereference(pr_dev_info);
++	if (likely(prdev)) {
++		atomic_set(&prdev->state, PAGE_REPORTING_REQUESTED);
++		mod_delayed_work(system_freezable_wq, &prdev->work, 0);
++	}
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(page_reporting_trigger_now);

@@ -1,0 +1,448 @@
+diff -Naur a/arch/um/include/shared/skas/skas.h b/arch/um/include/shared/skas/skas.h
+--- a/arch/um/include/shared/skas/skas.h	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/include/shared/skas/skas.h	2026-12-10 22:26:22.385482520 +0000
+@@ -10,6 +10,15 @@
+ 
+ extern int using_seccomp;
+ 
++enum uml_syscall_tier {
++	UML_TIER_SECCOMP = 1,
++	UML_TIER_PTRACE_SYSEMU = 2,
++	UML_TIER_PTRACE_SYSCALL = 3,
++};
++
++extern int uml_syscall_tier;
++extern const char *uml_syscall_tier_name(void);
++
+ extern void new_thread_handler(void);
+ extern void handle_syscall(struct uml_pt_regs *regs);
+ extern unsigned long current_stub_stack(void);
+diff -Naur a/arch/um/Kconfig b/arch/um/Kconfig
+--- a/arch/um/Kconfig	2026-12-10 22:25:48.272069752 +0000
++++ b/arch/um/Kconfig	2026-12-10 22:26:22.385012381 +0000
+@@ -89,6 +89,14 @@
+ config UML_SUBARCH_SUPPORTS_SMP
+ 	bool
+ 
++config UML_SECCOMP
++	bool "In-stub SECCOMP fast-path userspace interception"
++	default y if UML_ARM64
++	help
++	  Enables Tier 1 in-stub SECCOMP syscall interception when supported by
++	  the host kernel (Linux 5.x+), automatically falling back within <10 ms
++	  to Tier 2 PTRACE_SYSEMU or Tier 3 PTRACE_SYSCALL + NT_ARM_SYSTEM_CALL(-1).
++
+ config SMP
+ 	bool "Symmetric multi-processing support"
+ 	default n
+diff -Naur a/arch/um/kernel/skas/stub_exe.c b/arch/um/kernel/skas/stub_exe.c
+--- a/arch/um/kernel/skas/stub_exe.c	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/kernel/skas/stub_exe.c	2026-12-10 22:26:22.385728680 +0000
+@@ -144,10 +144,11 @@
+ 				 (offsetof(struct seccomp_data, instruction_pointer))),
+ 
+ 			/* [3] Mask out lower bits */
+-			BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0xfffff000),
++			BPF_STMT(BPF_ALU | BPF_AND | BPF_K, (unsigned int)~(UM_KERN_PAGE_SIZE - 1)),
+ 
+ 			/* [4] Jump to [6] if the lower bits are not on the expected page */
+-			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (init_data.stub_start) & 0xfffff000, 1, 0),
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
++				 (unsigned int)((init_data.stub_start) & ~(UM_KERN_PAGE_SIZE - 1)), 1, 0),
+ 
+ 			/* [5] Trap call, allow */
+ 			BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+@@ -166,6 +167,14 @@
+ 				 offsetof(struct seccomp_data, nr)),
+ 
+ 			/* [10-16] Check against permitted syscalls */
++#ifdef __aarch64__
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_futex, 6, 0),
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_recvmsg, 5, 0),
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_close, 4, 0),
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, STUB_MMAP_NR, 3, 0),
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 2, 0),
++			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn, 1, 0),
++#else
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_futex,
+ 				 7, 0),
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,__NR_recvmsg,
+@@ -185,6 +194,7 @@
+ #endif
+ 			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn,
+ 				 1, 0),
++#endif
+ 
+ 			/* [17] Not one of the permitted syscalls */
+ 			BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+diff -Naur a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
+--- a/arch/um/kernel/um_arch.c	2026-12-10 22:25:48.273266913 +0000
++++ b/arch/um/kernel/um_arch.c	2026-12-10 22:26:22.386715509 +0000
+@@ -10,7 +10,9 @@
+ #include <linux/ctype.h>
+ #include <linux/module.h>
+ #include <linux/panic_notifier.h>
++#include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <skas.h>
+ #include <linux/string.h>
+ #include <linux/string_choices.h>
+ #include <linux/utsname.h>
+@@ -544,3 +546,16 @@
+ 
+ late_initcall(init_pm_wake_signal);
+ #endif
++
++static int uml_syscall_tier_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "%s\n", uml_syscall_tier_name());
++	return 0;
++}
++
++static int __init uml_tier_proc_init(void)
++{
++	proc_create_single("uml_syscall_tier", 0444, NULL, uml_syscall_tier_show);
++	return 0;
++}
++late_initcall(uml_tier_proc_init);
+diff -Naur a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
+--- a/arch/um/os-Linux/skas/process.c	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/os-Linux/skas/process.c	2026-12-10 22:26:22.386492159 +0000
+@@ -17,6 +17,8 @@
+ #include <sys/wait.h>
+ #include <sys/stat.h>
+ #include <sys/socket.h>
++#include <sys/uio.h>
++#include <linux/elf.h>
+ #include <asm/unistd.h>
+ #include <as-layout.h>
+ #include <init.h>
+@@ -92,7 +94,7 @@
+ 	unsigned long regs[MAX_REG_NR];
+ 	int i;
+ 
+-	if (ptrace(PTRACE_GETREGS, pid, 0, regs) < 0)
++	if (ptrace_getregs(pid, regs) < 0)
+ 		return -errno;
+ 
+ 	printk(UM_KERN_ERR "Stub registers -\n");
+@@ -666,7 +668,7 @@
+ 			 * fail.  In this case, there is nothing to do but
+ 			 * just kill the process.
+ 			 */
+-			if (ptrace(PTRACE_SETREGS, pid, 0, regs->gp)) {
++			if (ptrace_setregs(pid, regs->gp)) {
+ 				printk(UM_KERN_ERR "%s - ptrace set regs failed, errno = %d\n",
+ 				       __func__, errno);
+ 				fatal_sigsegv();
+@@ -678,10 +680,13 @@
+ 				fatal_sigsegv();
+ 			}
+ 
+-			if (singlestepping())
+-				op = PTRACE_SYSEMU_SINGLESTEP;
+-			else
+-				op = PTRACE_SYSEMU;
++			if (uml_syscall_tier == UML_TIER_PTRACE_SYSEMU) {
++				op = singlestepping() ? PTRACE_SYSEMU_SINGLESTEP :
++							PTRACE_SYSEMU;
++			} else {
++				op = singlestepping() ? PTRACE_SINGLESTEP :
++							PTRACE_SYSCALL;
++			}
+ 
+ 			if (ptrace(op, pid, 0, 0)) {
+ 				printk(UM_KERN_ERR "%s - ptrace continue failed, op = %d, errno = %d\n",
+@@ -697,12 +702,33 @@
+ 			}
+ 
+ 			regs->is_user = 1;
+-			if (ptrace(PTRACE_GETREGS, pid, 0, regs->gp)) {
+-				printk(UM_KERN_ERR "%s - PTRACE_GETREGS failed, errno = %d\n",
++			if (ptrace_getregs(pid, regs->gp)) {
++				printk(UM_KERN_ERR "%s - ptrace_getregs failed, errno = %d\n",
+ 				       __func__, errno);
+ 				fatal_sigsegv();
+ 			}
+ 
++			if (uml_syscall_tier == UML_TIER_PTRACE_SYSCALL &&
++			    WIFSTOPPED(status) &&
++			    WSTOPSIG(status) == (SIGTRAP | 0x80)) {
++#ifdef __aarch64__
++				int cancel_nr = -1;
++				struct iovec cancel_iov = {
++					.iov_base = &cancel_nr,
++					.iov_len = sizeof(cancel_nr),
++				};
++				PT_SYSCALL_NR(regs->gp) = regs->gp[8];
++				ptrace(PTRACE_SETREGSET, pid, NT_ARM_SYSTEM_CALL,
++				       &cancel_iov);
++#else
++				ptrace(PTRACE_POKEUSER, pid, PT_SYSCALL_NR_OFFSET, -1);
++#endif
++				if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == 0)
++					CATCH_EINTR(waitpid(pid, &status,
++							    WUNTRACED | __WALL));
++				status = (SIGTRAP | 0x80) << 8 | 0x7f;
++			}
++
+ 			if (get_fp_registers(pid, regs->fp)) {
+ 				printk(UM_KERN_ERR "%s -  get_fp_registers failed, errno = %d\n",
+ 				       __func__, errno);
+diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
+--- a/arch/um/os-Linux/start_up.c	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/os-Linux/start_up.c	2026-12-10 22:26:22.386064377 +0000
+@@ -18,6 +18,9 @@
+ #include <sys/wait.h>
+ #include <sys/time.h>
+ #include <sys/resource.h>
++#include <sys/uio.h>
++#include <time.h>
++#include <linux/elf.h>
+ #include <asm/ldt.h>
+ #include <asm/unistd.h>
+ #include <init.h>
+@@ -140,16 +143,76 @@
+ 	}
+ }
+ 
+-static void __init check_sysemu(void)
++int uml_syscall_tier = UML_TIER_PTRACE_SYSCALL;
++
++const char *uml_syscall_tier_name(void)
++{
++	switch (uml_syscall_tier) {
++	case UML_TIER_SECCOMP:
++		return "seccomp";
++	case UML_TIER_PTRACE_SYSEMU:
++		return "sysemu";
++	default:
++		return "syscall";
++	}
++}
++
++static int __init probe_set_syscall_nr(int pid, int nr)
++{
++#ifdef __aarch64__
++	int sysno = nr;
++	struct iovec iov = { .iov_base = &sysno, .iov_len = sizeof(sysno) };
++
++	if (ptrace(PTRACE_SETREGSET, pid, NT_ARM_SYSTEM_CALL, &iov) < 0)
++		return -errno;
++	return 0;
++#else
++	if (ptrace(PTRACE_POKEUSER, pid, PT_SYSCALL_NR_OFFSET, nr) < 0)
++		return -errno;
++	return 0;
++#endif
++}
++
++static int __init probe_get_syscall_nr(int pid)
+ {
+-	int pid, n, status, count=0;
++#ifdef __aarch64__
++	unsigned long regs[MAX_REG_NR];
+ 
+-	os_info("Checking syscall emulation for ptrace...");
++	if (ptrace_getregs(pid, regs) < 0)
++		return -1;
++	return (int)regs[8];
++#else
++	return (int)ptrace(PTRACE_PEEKUSER, pid, PT_SYSCALL_NR_OFFSET, 0);
++#endif
++}
++
++static int __init probe_set_syscall_ret(int pid, long ret)
++{
++#ifdef __aarch64__
++	unsigned long regs[MAX_REG_NR];
++
++	if (ptrace_getregs(pid, regs) < 0)
++		return -1;
++	regs[0] = (unsigned long)ret;
++	return ptrace_setregs(pid, regs);
++#else
++	return ptrace(PTRACE_POKEUSER, pid, PT_SYSCALL_RET_OFFSET, ret) < 0 ? -errno : 0;
++#endif
++}
++
++static bool __init check_sysemu(void)
++{
++	int pid, n, status, count = 0;
++
++	os_info("Probing Tier 2 (PTRACE_SYSEMU)...");
+ 	pid = start_ptraced_child();
+ 
+ 	if ((ptrace(PTRACE_SETOPTIONS, pid, 0,
+-		   (void *) PTRACE_O_TRACESYSGOOD) < 0))
+-		fatal_perror("check_sysemu: PTRACE_SETOPTIONS failed");
++		   (void *) PTRACE_O_TRACESYSGOOD) < 0)) {
++		kill(pid, SIGKILL);
++		waitpid(pid, &status, 0);
++		return false;
++	}
+ 
+ 	while (1) {
+ 		count++;
+@@ -157,47 +220,37 @@
+ 			goto fail;
+ 		CATCH_EINTR(n = waitpid(pid, &status, WUNTRACED));
+ 		if (n < 0)
+-			fatal_perror("check_sysemu: wait failed");
++			goto fail;
+ 
+ 		if (WIFSTOPPED(status) &&
+-		    (WSTOPSIG(status) == (SIGTRAP|0x80))) {
+-			if (!count) {
+-				non_fatal("check_sysemu: SYSEMU_SINGLESTEP "
+-					  "doesn't singlestep");
++		    (WSTOPSIG(status) == (SIGTRAP | 0x80))) {
++			if (!count)
++				goto fail;
++			if (probe_set_syscall_ret(pid, os_getpid()) < 0)
+ 				goto fail;
+-			}
+-			n = ptrace(PTRACE_POKEUSER, pid, PT_SYSCALL_RET_OFFSET,
+-				   os_getpid());
+-			if (n < 0)
+-				fatal_perror("check_sysemu : failed to modify "
+-					     "system call return");
+ 			break;
+-		}
+-		else if (WIFSTOPPED(status) && (WSTOPSIG(status) == SIGTRAP))
++		} else if (WIFSTOPPED(status) && (WSTOPSIG(status) == SIGTRAP)) {
+ 			count++;
+-		else {
+-			non_fatal("check_sysemu: expected SIGTRAP or "
+-				  "(SIGTRAP | 0x80), got status = %d\n",
+-				  status);
++		} else {
+ 			goto fail;
+ 		}
+ 	}
+ 	stop_ptraced_child(pid, 0);
+-
+ 	os_info("OK\n");
+-
+-	return;
++	return true;
+ 
+ fail:
+-	stop_ptraced_child(pid, 1);
+-	fatal("missing\n");
++	kill(pid, SIGKILL);
++	waitpid(pid, &status, 0);
++	os_info("unavailable (falling back to Tier 3)\n");
++	return false;
+ }
+ 
+ static void __init check_ptrace(void)
+ {
+ 	int pid, syscall, n, status;
+ 
+-	os_info("Checking that ptrace can change system call numbers...");
++	os_info("Probing Tier 3 (PTRACE_SYSCALL + NT_ARM_SYSTEM_CALL(-1))...");
+ 	pid = start_ptraced_child();
+ 
+ 	if ((ptrace(PTRACE_SETOPTIONS, pid, 0,
+@@ -217,20 +270,23 @@
+ 			fatal("check_ptrace : expected (SIGTRAP|0x80), "
+ 			       "got status = %d", status);
+ 
+-		syscall = ptrace(PTRACE_PEEKUSER, pid, PT_SYSCALL_NR_OFFSET,
+-				 0);
++		syscall = probe_get_syscall_nr(pid);
+ 		if (syscall == __NR_getpid) {
+-			n = ptrace(PTRACE_POKEUSER, pid, PT_SYSCALL_NR_OFFSET,
+-				   __NR_getppid);
+-			if (n < 0)
+-				fatal_perror("check_ptrace : failed to modify "
+-					     "system call");
++			if (probe_set_syscall_nr(pid, -1) < 0)
++				fatal_perror("check_ptrace : NT_ARM_SYSTEM_CALL(-1) failed");
++			/* Consume cancelled syscall-exit stop and inject emulated ppid */
++			if (ptrace(PTRACE_SYSCALL, pid, 0, 0) < 0)
++				fatal_perror("check_ptrace : ptrace exit failed");
++			CATCH_EINTR(n = waitpid(pid, &status, WUNTRACED));
++			if (n < 0 || !WIFSTOPPED(status))
++				fatal_perror("check_ptrace : wait exit failed");
++			if (probe_set_syscall_ret(pid, getpid()) < 0)
++				fatal_perror("check_ptrace : failed to set return");
+ 			break;
+ 		}
+ 	}
+ 	stop_ptraced_child(pid, 0);
+ 	os_info("OK\n");
+-	check_sysemu();
+ }
+ 
+ extern unsigned long host_fp_size;
+@@ -421,7 +477,11 @@
+ 	}
+ }
+ 
++#ifdef CONFIG_UML_SECCOMP
++static int seccomp_config __initdata = 1;
++#else
+ static int seccomp_config __initdata;
++#endif
+ 
+ static int __init uml_seccomp_config(char *line, int *add)
+ {
+@@ -462,6 +522,8 @@
+ 
+ void __init os_early_checks(void)
+ {
++	struct timespec t0, t1;
++	long probe_us;
+ 	int pid;
+ 
+ 	/* Print out the core dump limits early */
+@@ -472,9 +534,17 @@
+ 	 */
+ 	check_tmpexec();
+ 
++	clock_gettime(CLOCK_MONOTONIC, &t0);
++
+ 	if (seccomp_config) {
+ 		if (init_seccomp()) {
+ 			using_seccomp = 1;
++			uml_syscall_tier = UML_TIER_SECCOMP;
++			clock_gettime(CLOCK_MONOTONIC, &t1);
++			probe_us = (t1.tv_sec - t0.tv_sec) * 1000000L +
++				   (t1.tv_nsec - t0.tv_nsec) / 1000L;
++			os_info("UML 3-tier probe: Tier 1 (seccomp) selected in %ld us\n",
++				probe_us);
+ 			return;
+ 		}
+ 
+@@ -482,11 +552,25 @@
+ 			fatal("SECCOMP userspace requested but not functional!\n");
+ 	}
+ 
+-	if (uml_ncpus > 1)
+-		fatal("SMP is not supported with PTRACE userspace.\n");
+-
+ 	using_seccomp = 0;
+-	check_ptrace();
++	if (check_sysemu()) {
++		uml_syscall_tier = UML_TIER_PTRACE_SYSEMU;
++	} else {
++		check_ptrace();
++		uml_syscall_tier = UML_TIER_PTRACE_SYSCALL;
++	}
++
++	clock_gettime(CLOCK_MONOTONIC, &t1);
++	probe_us = (t1.tv_sec - t0.tv_sec) * 1000000L +
++		   (t1.tv_nsec - t0.tv_nsec) / 1000L;
++	os_info("UML 3-tier probe: Tier %d (%s) selected in %ld us\n",
++		uml_syscall_tier, uml_syscall_tier_name(), probe_us);
++
++	if (uml_ncpus > 1) {
++		os_warn("PTRACE tier %s active; clamping ncpus from %d to 1\n",
++			uml_syscall_tier_name(), uml_ncpus);
++		uml_ncpus = 1;
++	}
+ 
+ 	pid = start_ptraced_child();
+ 	if (init_pid_registers(pid))

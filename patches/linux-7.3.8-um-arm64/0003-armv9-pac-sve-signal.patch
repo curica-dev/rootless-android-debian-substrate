@@ -1,0 +1,531 @@
+diff -Naur a/arch/arm64/um/asm/elf.h b/arch/arm64/um/asm/elf.h
+--- a/arch/arm64/um/asm/elf.h	2026-12-10 22:25:48.275832712 +0000
++++ b/arch/arm64/um/asm/elf.h	2026-12-10 22:26:58.342802196 +0000
+@@ -29,7 +29,9 @@
+ #define ELF_ET_DYN_BASE (TASK_SIZE / 3 * 2)
+ 
+ extern long elf_aux_hwcap;
++extern long elf_aux_hwcap2;
+ #define ELF_HWCAP (elf_aux_hwcap)
++#define ELF_HWCAP2 (elf_aux_hwcap2)
+ extern char *elf_aux_platform;
+ #define ELF_PLATFORM (elf_aux_platform ?: "aarch64")
+ 
+diff -Naur a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
+--- a/arch/arm64/um/asm/processor.h	2026-12-10 22:25:48.275920480 +0000
++++ b/arch/arm64/um/asm/processor.h	2026-12-10 22:26:58.343021788 +0000
+@@ -5,11 +5,22 @@
+ #include <linux/time-internal.h>
+ #include <sysdep/faultinfo.h>
+ 
++#include <asm/ptrace.h>
++
+ struct arch_thread {
+ 	unsigned long tp_value;
++	unsigned int sve_vl;
++	unsigned long pac_enabled_keys;
++	struct user_pac_mask pac_mask;
++	struct user_pac_address_keys paca_keys;
++	struct user_pac_generic_keys pacg_keys;
+ };
+ 
+-#define INIT_ARCH_THREAD { .tp_value = 0 }
++#define INIT_ARCH_THREAD { \
++	.tp_value = 0, \
++	.sve_vl = 0, \
++	.pac_enabled_keys = 0, \
++}
+ 
+ #define arch_copy_thread(src, dst) do { *(dst) = *(src); } while (0)
+ 
+diff -Naur a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext.c
+--- a/arch/arm64/um/os-Linux/mcontext.c	2026-12-10 22:25:48.278519100 +0000
++++ b/arch/arm64/um/os-Linux/mcontext.c	2026-12-10 22:26:58.343552895 +0000
+@@ -3,9 +3,42 @@
+ #include <string.h>
+ #include <sys/ucontext.h>
+ #include <asm/sigcontext.h>
++#include <elf_user.h>
+ #include <sysdep/ptrace.h>
+ #include <sysdep/mcontext.h>
+ 
++static const struct _aarch64_ctx *find_ctx_record(const unsigned char *base,
++						  size_t limit, __u32 magic)
++{
++	size_t off = 0;
++
++	while (off + sizeof(struct _aarch64_ctx) <= limit) {
++		const struct _aarch64_ctx *hdr =
++			(const struct _aarch64_ctx *)(base + off);
++
++		if (hdr->magic == 0 && hdr->size == 0)
++			break;
++		if (hdr->size < sizeof(struct _aarch64_ctx) || off + hdr->size > limit)
++			break;
++		if (hdr->magic == magic)
++			return hdr;
++		if (hdr->magic == EXTRA_MAGIC &&
++		    hdr->size >= sizeof(struct extra_context)) {
++			const struct extra_context *ec = (const struct extra_context *)hdr;
++			const struct _aarch64_ctx *sub;
++
++			if (ec->datap && ec->size >= sizeof(struct _aarch64_ctx)) {
++				sub = find_ctx_record((const unsigned char *)(uintptr_t)ec->datap,
++						      ec->size, magic);
++				if (sub)
++					return sub;
++			}
++		}
++		off += hdr->size;
++	}
++	return NULL;
++}
++
+ void get_regs_from_mc(struct uml_pt_regs *regs, mcontext_t *mc)
+ {
+ 	memcpy(regs->gp, mc->regs, sizeof(unsigned long) * 31);
+@@ -34,10 +67,32 @@
+ 		   unsigned long *fp_size_out)
+ {
+ 	mcontext_t *mc = (void *)&data->sigstack[data->mctx_offset];
++	const struct _aarch64_ctx *rec;
++	unsigned long fp_len = sizeof(struct user_fpsimd_state);
+ 
+ 	get_regs_from_mc(regs, mc);
++	rec = find_ctx_record(mc->__reserved, sizeof(mc->__reserved), SVE_MAGIC);
++	if (rec) {
++		const struct sve_context *sc = (const struct sve_context *)rec;
++		unsigned int vq = sve_vq_from_vl(sc->vl);
++
++		data->arch_data.sve_vl = sc->vl;
++		if (sc->head.size >= SVE_SIG_CONTEXT_SIZE(vq))
++			fp_len = SVE_PT_SIZE(vq, SVE_PT_REGS_SVE);
++	} else {
++		rec = find_ctx_record(mc->__reserved, sizeof(mc->__reserved), FPSIMD_MAGIC);
++		if (rec && fp_size_out == NULL && host_fp_size >= sizeof(struct user_fpsimd_state)) {
++			const struct fpsimd_context *fc = (const struct fpsimd_context *)rec;
++			struct user_fpsimd_state *dst = (struct user_fpsimd_state *)regs->fp;
++
++			memcpy(dst->vregs, fc->vregs, sizeof(dst->vregs));
++			dst->fpsr = fc->fpsr;
++			dst->fpcr = fc->fpcr;
++		}
++	}
++
+ 	if (fp_size_out)
+-		*fp_size_out = sizeof(struct user_fpsimd_state);
++		*fp_size_out = fp_len;
+ 	return 0;
+ }
+ 
+@@ -45,11 +100,27 @@
+ 		   int single_stepping)
+ {
+ 	mcontext_t *mc = (void *)&data->sigstack[data->mctx_offset];
++	const struct _aarch64_ctx *rec;
+ 
+ 	if ((unsigned long)mc < (unsigned long)data->sigstack ||
+ 	    (unsigned long)mc > (unsigned long)data->sigstack +
+ 			sizeof(data->sigstack) - sizeof(*mc))
+ 		return -EINVAL;
++
++	/* Strip stale PAC bits on PC if mask was probed by host */
++	if (data->arch_data.pac_mask.insn_mask)
++		regs->gp[HOST_PC] &= ~data->arch_data.pac_mask.insn_mask;
++
+ 	get_mc_from_regs(regs, mc, single_stepping);
++
++	rec = find_ctx_record(mc->__reserved, sizeof(mc->__reserved), FPSIMD_MAGIC);
++	if (rec) {
++		struct fpsimd_context *fc = (struct fpsimd_context *)(uintptr_t)rec;
++		const struct user_fpsimd_state *src = (const struct user_fpsimd_state *)regs->fp;
++
++		memcpy(fc->vregs, src->vregs, sizeof(fc->vregs));
++		fc->fpsr = src->fpsr;
++		fc->fpcr = src->fpcr;
++	}
+ 	return 0;
+ }
+diff -Naur a/arch/arm64/um/os-Linux/registers.c b/arch/arm64/um/os-Linux/registers.c
+--- a/arch/arm64/um/os-Linux/registers.c	2026-12-10 22:25:48.278434921 +0000
++++ b/arch/arm64/um/os-Linux/registers.c	2026-12-10 22:26:58.343106573 +0000
+@@ -1,24 +1,28 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <errno.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/ptrace.h>
+ #include <sys/uio.h>
+ #include <linux/elf.h>
++#include <asm/hwcap.h>
+ #include <asm/ptrace.h>
++#include <elf_user.h>
+ #include <longjmp.h>
+ #include <sysdep/ptrace_user.h>
+ #include <registers.h>
+ 
+ unsigned long host_fp_size = sizeof(struct user_fpsimd_state);
++static unsigned long ptrace_fp_regset = NT_PRFPREG;
+ 
+ int get_fp_registers(int pid, unsigned long *regs)
+ {
+ 	struct iovec iov = {
+ 		.iov_base = regs,
+-		.iov_len = sizeof(struct user_fpsimd_state),
++		.iov_len = host_fp_size,
+ 	};
+ 
+-	if (ptrace(PTRACE_GETREGSET, pid, NT_PRFPREG, &iov) < 0)
++	if (ptrace(PTRACE_GETREGSET, pid, ptrace_fp_regset, &iov) < 0)
+ 		return -errno;
+ 	return 0;
+ }
+@@ -27,16 +31,82 @@
+ {
+ 	struct iovec iov = {
+ 		.iov_base = regs,
+-		.iov_len = sizeof(struct user_fpsimd_state),
++		.iov_len = host_fp_size,
+ 	};
+ 
+-	if (ptrace(PTRACE_SETREGSET, pid, NT_PRFPREG, &iov) < 0)
++	if (ptrace(PTRACE_SETREGSET, pid, ptrace_fp_regset, &iov) < 0)
+ 		return -errno;
+ 	return 0;
+ }
+ 
++int get_pac_registers(int pid, struct user_pac_address_keys *paca,
++		      struct user_pac_generic_keys *pacg,
++		      struct user_pac_mask *mask)
++{
++	struct iovec iov;
++
++	if (!(elf_aux_hwcap & (HWCAP_PACA | HWCAP_PACG)))
++		return 0;
++
++	if (paca && (elf_aux_hwcap & HWCAP_PACA)) {
++		iov.iov_base = paca;
++		iov.iov_len = sizeof(*paca);
++		if (ptrace(PTRACE_GETREGSET, pid, NT_ARM_PACA_KEYS, &iov) < 0)
++			return -errno;
++	}
++	if (pacg && (elf_aux_hwcap & HWCAP_PACG)) {
++		iov.iov_base = pacg;
++		iov.iov_len = sizeof(*pacg);
++		if (ptrace(PTRACE_GETREGSET, pid, NT_ARM_PACG_KEYS, &iov) < 0)
++			return -errno;
++	}
++	if (mask) {
++		iov.iov_base = mask;
++		iov.iov_len = sizeof(*mask);
++		ptrace(PTRACE_GETREGSET, pid, NT_ARM_PAC_MASK, &iov);
++	}
++	return 0;
++}
++
++int put_pac_registers(int pid, const struct user_pac_address_keys *paca,
++		      const struct user_pac_generic_keys *pacg)
++{
++	struct iovec iov;
++
++	if (paca && (elf_aux_hwcap & HWCAP_PACA)) {
++		iov.iov_base = (void *)paca;
++		iov.iov_len = sizeof(*paca);
++		if (ptrace(PTRACE_SETREGSET, pid, NT_ARM_PACA_KEYS, &iov) < 0)
++			return -errno;
++	}
++	if (pacg && (elf_aux_hwcap & HWCAP_PACG)) {
++		iov.iov_base = (void *)pacg;
++		iov.iov_len = sizeof(*pacg);
++		if (ptrace(PTRACE_SETREGSET, pid, NT_ARM_PACG_KEYS, &iov) < 0)
++			return -errno;
++	}
++	return 0;
++}
++
+ int arch_init_registers(int pid)
+ {
++	if (host_sve_vl > 0) {
++		unsigned int vq = sve_vq_from_vl(host_sve_vl);
++		unsigned long sve_sz = SVE_PT_SIZE(vq, SVE_PT_REGS_SVE);
++		void *buf = calloc(1, sve_sz);
++
++		if (buf) {
++			struct iovec iov = { .iov_base = buf, .iov_len = sve_sz };
++			if (ptrace(PTRACE_GETREGSET, pid, NT_ARM_SVE, &iov) == 0) {
++				ptrace_fp_regset = NT_ARM_SVE;
++				host_fp_size = sve_sz;
++				free(buf);
++				return 0;
++			}
++			free(buf);
++		}
++	}
++	ptrace_fp_regset = NT_PRFPREG;
+ 	host_fp_size = sizeof(struct user_fpsimd_state);
+ 	return 0;
+ }
+diff -Naur a/arch/arm64/um/shared/sysdep/stub-data.h b/arch/arm64/um/shared/sysdep/stub-data.h
+--- a/arch/arm64/um/shared/sysdep/stub-data.h	2026-12-10 22:25:48.274463860 +0000
++++ b/arch/arm64/um/shared/sysdep/stub-data.h	2026-12-10 22:26:58.342893171 +0000
+@@ -2,11 +2,19 @@
+ #ifndef __ARCH_ARM64_STUB_DATA_H
+ #define __ARCH_ARM64_STUB_DATA_H
+ 
+-#define STUB_SYNC_TLS (1 << 0)
++#include <asm/ptrace.h>
++
++#define STUB_SYNC_TLS      (1 << 0)
++#define STUB_SYNC_PAC_KEYS (1 << 1)
+ 
+ struct stub_data_arch {
+ 	int sync;
++	unsigned int sve_vl;
+ 	unsigned long tls;
++	unsigned long pac_enabled_keys;
++	struct user_pac_mask pac_mask;
++	struct user_pac_address_keys paca_keys;
++	struct user_pac_generic_keys pacg_keys;
+ };
+ 
+ #endif
+diff -Naur a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
+--- a/arch/arm64/um/signal.c	2026-12-10 22:25:48.278340866 +0000
++++ b/arch/arm64/um/signal.c	2026-12-10 22:26:58.343646293 +0000
+@@ -3,8 +3,11 @@
+ #include <linux/kernel.h>
+ #include <linux/syscalls.h>
+ #include <linux/uaccess.h>
++#include <asm/hwcap.h>
++#include <asm/sigcontext.h>
+ #include <asm/unistd.h>
+ #include <asm/ucontext.h>
++#include <elf_user.h>
+ #include <frame_kern.h>
+ 
+ struct rt_sigframe {
+@@ -12,29 +15,97 @@
+ 	struct ucontext uc;
+ };
+ 
++static size_t calc_sve_extra_bytes(unsigned int *vl_out)
++{
++	unsigned int vl = current->thread.arch.sve_vl ?: host_sve_vl;
++
++	if (!(elf_aux_hwcap & HWCAP_SVE) || !sve_vl_valid(vl)) {
++		*vl_out = 0;
++		return 0;
++	}
++	*vl_out = vl;
++	return SVE_SIG_CONTEXT_SIZE(sve_vq_from_vl(vl));
++}
++
+ int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
+ 			  struct pt_regs *regs, sigset_t *set)
+ {
++	unsigned int vl = 0;
++	size_t sve_bytes = calc_sve_extra_bytes(&vl);
++	size_t inline_cap = sizeof(((struct sigcontext *)0)->__reserved);
++	size_t base_recs = sizeof(struct fpsimd_context) + sizeof(struct _aarch64_ctx);
++	bool use_extra = (sve_bytes > 0) &&
++			 (base_recs + sve_bytes + sizeof(struct extra_context) > inline_cap);
++	size_t extra_bytes = use_extra ? ALIGN(sve_bytes + sizeof(struct _aarch64_ctx), 16) : 0;
++	size_t frame_bytes = ALIGN(sizeof(struct rt_sigframe) + extra_bytes, 16);
+ 	struct rt_sigframe __user *frame;
++	unsigned char __user *res_p;
++	struct fpsimd_context fc = {};
++	struct _aarch64_ctx term = { 0, 0 };
++	unsigned long pstate;
+ 	int err = 0;
+ 
+-	frame = (struct rt_sigframe __user *)round_down(stack_top - sizeof(*frame), 16);
+-	if (!access_ok(frame, sizeof(*frame)))
++	frame = (struct rt_sigframe __user *)round_down(stack_top - frame_bytes, 16);
++	if (!access_ok(frame, frame_bytes))
+ 		return -EFAULT;
+ 
+ 	err |= copy_siginfo_to_user(&frame->info, &ksig->info);
+ 	err |= __put_user(0, &frame->uc.uc_flags);
+ 	err |= __put_user(NULL, &frame->uc.uc_link);
+ 	err |= __save_altstack(&frame->uc.uc_stack, PT_REGS_SP(regs));
++
+ 	err |= __copy_to_user(&frame->uc.uc_mcontext.regs, regs->regs.gp,
+ 			      sizeof(unsigned long) * 31);
+ 	err |= __put_user(PT_REGS_SP(regs), &frame->uc.uc_mcontext.sp);
+ 	err |= __put_user(PT_REGS_IP(regs), &frame->uc.uc_mcontext.pc);
+-	err |= __put_user(UPT_PSTATE(&regs->regs), &frame->uc.uc_mcontext.pstate);
++	pstate = UPT_PSTATE(&regs->regs);
++	err |= __put_user(pstate, &frame->uc.uc_mcontext.pstate);
+ 	err |= __copy_to_user(&frame->uc.uc_sigmask, set, sizeof(*set));
++
++	/* Populate fpsimd_context + variable-VL sve_context (inline or EXTRA_MAGIC) */
++	fc.head.magic = FPSIMD_MAGIC;
++	fc.head.size = sizeof(fc);
++	if (host_fp_size >= sizeof(struct user_fpsimd_state)) {
++		const struct user_fpsimd_state *st =
++			(const struct user_fpsimd_state *)regs->regs.fp;
++		fc.fpsr = st->fpsr;
++		fc.fpcr = st->fpcr;
++		memcpy(fc.vregs, st->vregs, sizeof(fc.vregs));
++	}
++	res_p = frame->uc.uc_mcontext.__reserved;
++	err |= __copy_to_user(res_p, &fc, sizeof(fc));
++	res_p += sizeof(fc);
++
++	if (sve_bytes > 0) {
++		struct sve_context sc = {
++			.head = { .magic = SVE_MAGIC, .size = sve_bytes },
++			.vl = vl,
++			.flags = 0,
++		};
++		if (use_extra) {
++			unsigned char __user *extra_ptr =
++				(unsigned char __user *)frame +
++				ALIGN(sizeof(struct rt_sigframe), 16);
++			struct extra_context ec = {
++				.head = { .magic = EXTRA_MAGIC, .size = sizeof(ec) },
++				.datap = (__u64)(unsigned long)extra_ptr,
++				.size = extra_bytes,
++			};
++			err |= __copy_to_user(res_p, &ec, sizeof(ec));
++			res_p += sizeof(ec);
++			err |= __copy_to_user(extra_ptr, &sc, sizeof(sc));
++			err |= __copy_to_user(extra_ptr + sve_bytes, &term, sizeof(term));
++		} else {
++			err |= __copy_to_user(res_p, &sc, sizeof(sc));
++			res_p += sve_bytes;
++		}
++	}
++	err |= __copy_to_user(res_p, &term, sizeof(term));
+ 	if (err)
+ 		return -EFAULT;
+ 
++	/* Clear BTYPE on handler entry so BTI landing pads accept signal delivery */
++	UPT_PSTATE(&regs->regs) = pstate & ~PSR_BTYPE_MASK;
+ 	PT_REGS_SP(regs) = (unsigned long)frame;
+ 	regs->regs.gp[0] = ksig->sig;
+ 	regs->regs.gp[1] = (unsigned long)&frame->info;
+@@ -50,6 +121,7 @@
+ 	unsigned long sp = PT_REGS_SP(&current->thread.regs);
+ 	struct rt_sigframe __user *frame = (struct rt_sigframe __user *)sp;
+ 	struct pt_regs *regs = &current->thread.regs;
++	struct fpsimd_context fc;
+ 	sigset_t set;
+ 	int err = 0;
+ 
+@@ -62,6 +134,15 @@
+ 	err |= __get_user(PT_REGS_SP(regs), &frame->uc.uc_mcontext.sp);
+ 	err |= __get_user(PT_REGS_IP(regs), &frame->uc.uc_mcontext.pc);
+ 	err |= __get_user(UPT_PSTATE(&regs->regs), &frame->uc.uc_mcontext.pstate);
++	if (__copy_from_user(&fc, frame->uc.uc_mcontext.__reserved, sizeof(fc)) == 0 &&
++	    fc.head.magic == FPSIMD_MAGIC &&
++	    host_fp_size >= sizeof(struct user_fpsimd_state)) {
++		struct user_fpsimd_state *st =
++			(struct user_fpsimd_state *)regs->regs.fp;
++		st->fpsr = fc.fpsr;
++		st->fpcr = fc.fpcr;
++		memcpy(st->vregs, fc.vregs, sizeof(fc.vregs));
++	}
+ 	if (err)
+ 		goto segfault;
+ 
+diff -Naur a/arch/um/include/shared/elf_user.h b/arch/um/include/shared/elf_user.h
+--- a/arch/um/include/shared/elf_user.h	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/include/shared/elf_user.h	2026-12-10 22:26:58.342193701 +0000
+@@ -11,6 +11,15 @@
+ 
+ #ifndef AT_SYSINFO
+ #define AT_SYSINFO 32
++#ifndef AT_HWCAP2
++#define AT_HWCAP2 26
++#endif
++
++extern long elf_aux_hwcap;
++extern long elf_aux_hwcap2;
++extern unsigned int host_sve_vl;
++extern void uml_sanitize_hwcaps(void);
++
+ #endif
+ #ifndef AT_SYSINFO_EHDR
+ #define AT_SYSINFO_EHDR 33
+diff -Naur a/arch/um/os-Linux/elf_aux.c b/arch/um/os-Linux/elf_aux.c
+--- a/arch/um/os-Linux/elf_aux.c	2026-12-06 00:19:17.000000000 +0000
++++ b/arch/um/os-Linux/elf_aux.c	2026-12-10 22:26:58.342649948 +0000
+@@ -10,6 +10,8 @@
+  */
+ #include <elf.h>
+ #include <stddef.h>
++#include <sys/prctl.h>
++#include <asm/hwcap.h>
+ #include <init.h>
+ #include <elf_user.h>
+ #include <mem_user.h>
+@@ -25,6 +27,49 @@
+ /* These are initialized very early in boot and never changed */
+ char * elf_aux_platform;
+ long elf_aux_hwcap;
++long elf_aux_hwcap2;
++unsigned int host_sve_vl;
++
++void __init uml_sanitize_hwcaps(void)
++{
++#ifdef __aarch64__
++	/*
++	 * Preserve ARMv8.0-A through ARMv9-A userspace ISA features (FP, ASIMD,
++	 * crypto, SVE, SVE2, PACA, PACG, BTI) required by Debian 13.8 ELF64
++	 * binaries while stripping host-kernel-only extensions (MTE, SME, GCS,
++	 * POE, EVTSTRM) that cannot be safely virtualized inside SKAS0 stubs.
++	 */
++	const unsigned long hwcap_allow =
++		HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_PMULL |
++		HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32 | HWCAP_ATOMICS |
++		HWCAP_FPHP | HWCAP_ASIMDHP | HWCAP_CPUID | HWCAP_ASIMDRDM |
++		HWCAP_JSCVT | HWCAP_FCMA | HWCAP_LRCPC | HWCAP_DCPOP |
++		HWCAP_SHA3 | HWCAP_SM3 | HWCAP_SM4 | HWCAP_ASIMDDP |
++		HWCAP_SHA512 | HWCAP_SVE | HWCAP_ASIMDFHM | HWCAP_DIT |
++		HWCAP_USCAT | HWCAP_ILRCPC | HWCAP_FLAGM | HWCAP_SSBS |
++		HWCAP_SB | HWCAP_PACA | HWCAP_PACG;
++	const unsigned long hwcap2_allow =
++		HWCAP2_DCPODP | HWCAP2_SVE2 | HWCAP2_SVEAES | HWCAP2_SVEPMULL |
++		HWCAP2_SVEBITPERM | HWCAP2_SVESHA3 | HWCAP2_SVESM4 |
++		HWCAP2_FLAGM2 | HWCAP2_FRINT | HWCAP2_SVEI8MM |
++		HWCAP2_SVEF32MM | HWCAP2_SVEF64MM | HWCAP2_SVEBF16 |
++		HWCAP2_I8MM | HWCAP2_BF16 | HWCAP2_DGH | HWCAP2_RNG |
++		HWCAP2_BTI | HWCAP2_ECV | HWCAP2_AFP | HWCAP2_RPRES |
++		HWCAP2_CSSC | HWCAP2_RPRFM | HWCAP2_SVE2P1 | HWCAP2_MOPS |
++		HWCAP2_HBC;
++
++	elf_aux_hwcap &= (long)hwcap_allow;
++	elf_aux_hwcap2 &= (long)hwcap2_allow;
++
++	if (elf_aux_hwcap & HWCAP_SVE) {
++		int vl = prctl(PR_SVE_GET_VL);
++		if (vl > 0)
++			host_sve_vl = (unsigned int)(vl & PR_SVE_VL_LEN_MASK);
++		else
++			elf_aux_hwcap &= ~HWCAP_SVE;
++	}
++#endif
++}
+ 
+ __init void scan_elf_aux( char **envp)
+ {
+@@ -37,14 +82,14 @@
+ 			case AT_HWCAP:
+ 				elf_aux_hwcap = auxv->a_un.a_val;
+ 				break;
++			case AT_HWCAP2:
++				elf_aux_hwcap2 = auxv->a_un.a_val;
++				break;
+ 			case AT_PLATFORM:
+-                                /* elf.h removed the pointer elements from
+-                                 * a_un, so we have to use a_val, which is
+-                                 * all that's left.
+-                                 */
+ 				elf_aux_platform =
+ 					(char *) (long) auxv->a_un.a_val;
+ 				break;
+ 		}
+ 	}
++	uml_sanitize_hwcaps();
+ }
