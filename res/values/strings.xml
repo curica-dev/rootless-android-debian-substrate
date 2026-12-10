@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mobile Debian</string>
+    <string name="admin_label">Mobile Debian Substrate Owner</string>
+    <string name="admin_description">Headless Device Owner bridge for Mobile Debian Linux workstation execution.</string>
+</resources>
