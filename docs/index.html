@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SUBSTRATE-MD-1.0 — Online 6-Tap QR Installation &amp; Verification Portal</title>
+  <meta name="description" content="Install Mobile Debian 13.8 (Trixie arm64) on locked-bootloader aarch64 Android smartphones (Android 9.0–17 QPR2) via 6-tap Welcome screen Managed Provisioning QR with SHA-256 verification and air-gapped LAN support.">
+  <meta name="theme-color" content="#0e1014">
+
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="SUBSTRATE-MD-1.0 — Online 6-Tap QR Installation &amp; Verification Portal">
+  <meta property="og:description" content="Zero-root Device Owner provisioning (dev.substrate.debian) for Mobile Debian 13.8 on Android 9.0–17 QPR2 with Linux 7.3.8 UML, Phoc Pure-Wayland, and StrongBox + Argon2id LUKS2 persistence.">
+  <meta property="og:url" content="https://curica-dev.github.io/rootless-android-debian-substrate/">
+  <meta property="og:image" content="https://curica-dev.github.io/rootless-android-debian-substrate/substrate-qr.png">
+
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="SUBSTRATE-MD-1.0 — 6-Tap Android QR Installation Portal">
+  <meta name="twitter:description" content="Scan the verified Device Owner QR code on a factory-reset Android Welcome screen to boot Mobile Debian 13.8 with intact Verified Boot and 1-Click Stock Restore.">
+
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Crect width='108' height='108' rx='22' fill='%23000000'/%3E%3Cpath fill='%23D70A53' d='M57.86 40.39c.12-.24.59-.86.75-1.4.17-.54.29-1.2.25-1.85-.05-.65-.2-1.39-.51-2.07-.32-.67-.78-1.39-1.38-1.97-.59-.58-1.36-1.15-2.2-1.53-.85-.38-1.85-.67-2.87-.75-1.02-.07-2.16 0-3.24.3-1.07.3-2.22.79-3.21 1.48-.99.69-1.97 1.61-2.74 2.66-.76 1.06-1.43 2.33-1.83 3.67-.4 1.33-.64 2.86-.58 4.34.06 1.49.36 3.1.93 4.57.56 1.47 1.42 2.98 2.49 4.26 1.07 1.28 2.43 2.5 3.93 3.41 1.51.91 3.28 1.67 5.08 2.07 1.8.4 3.81.55 5.73.35 1.92-.2 3.96-.73 5.79-1.57 1.84-.84 3.68-2.03 5.21-3.47 1.53-1.44 2.95-3.23 3.98-5.15 1.04-1.92 1.85-4.14 2.23-6.37.39-2.23.45-4.68.1-7-.35-2.31-1.09-4.74-2.19-6.89-1.1-2.16-2.62-4.29-4.39-6.04-1.78-1.75-3.95-3.34-6.26-4.48-2.3-1.14-4.95-1.99-7.56-2.35-2.62-.35-5.47-.43-8.14.22-2.67.65-5.55 1.96-7.88 3.69-2.33 1.74-4.49 4.13-6.1 6.75-1.62 2.61-2.85 5.72-3.6 8.94-.75 3.22-1.09 6.81-.91 10.38.19 3.56.86 7.38 2.03 11.01 1.16 3.63 2.86 7.36 4.97 10.77 2.11 3.4 4.76 6.76 7.71 9.67 2.95 2.91 8.31 6.51 9.98 7.81l.01-.05c-1.63-1.33-6.95-5.03-9.8-8-2.85-2.97-5.36-6.41-7.3-9.83-1.95-3.42-3.42-7.16-4.37-10.71-.95-3.55-1.36-7.24-1.33-10.59.03-3.35.6-6.66 1.5-9.53.89-2.86 2.25-5.51 3.85-7.67 1.6-2.16 3.66-3.95 5.73-5.31 2.08-1.35 4.49-2.38 6.72-2.81 2.23-.43 4.56-.17 6.66.24 2.1.42 4.16 1.26 5.93 2.28 1.77 1.02 3.38 2.38 4.67 3.83 1.29 1.45 2.34 3.17 3.07 4.86.72 1.69 1.15 3.55 1.3 5.29.15 1.73-.02 3.53-.41 5.14-.38 1.6-1.08 3.17-1.9 4.49-.83 1.32-1.92 2.51-3.05 3.45-1.13.94-2.46 1.68-3.75 2.18-1.29.5-2.69.76-3.99.82-1.3.06-2.63-.13-3.8-.46-1.17-.33-2.29-.89-3.23-1.53-.94-.65-1.77-1.48-2.41-2.33-.64-.84-1.12-1.82-1.43-2.76-.31-.94-.44-1.94-.44-2.86 0-.91.19-1.83.46-2.63.28-.8.72-1.55 1.19-2.17.48-.61 1.09-1.13 1.68-1.52.6-.4 1.28-.67 1.91-.83.63-.16 1.3-.19 1.89-.14.59.05 1.16.23 1.65.45.49.21.93.53 1.28.87.34.33.62.73.81 1.11.2.38.3.8.35 1.17.05.38.01.75-.05 1.08-.06.32-.27.73-.32.87Z'/%3E%3C/svg%3E">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a id="skip-to-main" class="skip-link" href="#install">Skip to installation QR</a>
+
+  <header id="site-header" class="site-header">
+    <div class="container header-inner">
+      <a id="brand-home" class="brand" href="#install">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 108 108" width="24" height="24" focusable="false">
+            <path fill="#D70A53" d="M 57.86,40.39 C 57.98,40.15 58.45,39.53 58.61,38.99 C 58.78,38.45 58.90,37.79 58.86,37.14 C 58.81,36.49 58.66,35.75 58.35,35.07 C 58.03,34.40 57.57,33.68 56.97,33.10 C 56.38,32.52 55.61,31.95 54.77,31.57 C 53.92,31.19 52.92,30.90 51.90,30.82 C 50.88,30.75 49.74,30.82 48.66,31.12 C 47.59,31.42 46.44,31.91 45.45,32.60 C 44.46,33.29 43.48,34.21 42.71,35.26 C 41.95,36.32 41.28,37.59 40.88,38.93 C 40.48,40.26 40.24,41.79 40.30,43.27 C 40.36,44.76 40.66,46.37 41.23,47.84 C 41.79,49.31 42.65,50.82 43.72,52.10 C 44.79,53.38 46.15,54.60 47.65,55.51 C 49.16,56.42 50.93,57.18 52.73,57.58 C 54.53,57.98 56.54,58.13 58.46,57.93 C 60.38,57.73 62.42,57.20 64.25,56.36 C 66.09,55.52 67.93,54.33 69.46,52.89 C 70.99,51.45 72.41,49.66 73.44,47.74 C 74.48,45.82 75.29,43.60 75.67,41.37 C 76.06,39.14 76.12,36.69 75.77,34.37 C 75.42,32.06 74.68,29.63 73.58,27.48 C 72.48,25.32 70.96,23.19 69.19,21.44 C 67.41,19.69 65.24,18.10 62.93,16.96 C 60.63,15.82 57.98,14.97 55.37,14.61 C 52.75,14.26 49.90,14.18 47.23,14.83 C 44.56,15.48 41.68,16.79 39.35,18.52 C 37.02,20.26 34.86,22.65 33.25,25.27 C 31.63,27.88 30.40,30.99 29.65,34.21 C 28.90,37.43 28.56,41.02 28.74,44.59 C 28.93,48.15 29.60,51.97 30.77,55.60 C 31.93,59.23 33.63,62.96 35.74,66.37 C 37.85,69.77 40.50,73.13 43.45,76.04 C 46.40,78.95 51.76,82.55 53.43,83.85 L 53.44,83.80 C 51.81,82.47 46.49,78.77 43.64,75.80 C 40.79,72.83 38.28,69.39 36.34,65.97 C 34.39,62.55 32.92,58.81 31.97,55.26 C 31.02,51.71 30.61,48.02 30.64,44.67 C 30.67,41.32 31.24,38.01 32.14,35.14 C 33.03,32.28 34.39,29.63 35.99,27.47 C 37.59,25.31 39.65,23.52 41.72,22.16 C 43.80,20.81 46.21,19.78 48.44,19.35 C 50.67,18.92 53.00,19.18 55.10,19.59 C 57.20,20.01 59.26,20.85 61.03,21.87 C 62.80,22.89 64.41,24.25 65.70,25.70 C 66.99,27.15 68.04,28.87 68.77,30.56 C 69.49,32.25 69.92,34.11 70.07,35.85 C 70.22,37.58 70.05,39.38 69.66,40.99 C 69.28,42.59 68.58,44.16 67.76,45.48 C 66.93,46.80 65.84,47.99 64.71,48.93 C 63.58,49.87 62.25,50.61 60.96,51.11 C 59.67,51.61 58.27,51.87 56.97,51.93 C 55.67,51.99 54.34,51.80 53.17,51.47 C 52.00,51.14 50.88,50.58 49.94,49.94 C 49.00,49.29 48.17,48.46 47.53,47.61 C 46.89,46.77 46.41,45.79 46.10,44.85 C 45.79,43.91 45.66,42.91 45.66,41.99 C 45.66,41.08 45.85,40.16 46.12,39.36 C 46.40,38.56 46.84,37.81 47.31,37.19 C 47.79,36.58 48.40,36.06 48.99,35.67 C 49.59,35.27 50.27,35.00 50.90,34.84 C 51.53,34.68 52.20,34.65 52.79,34.70 C 53.38,34.75 53.95,34.93 54.44,35.15 C 54.93,35.36 55.37,35.68 55.72,36.02 C 56.06,36.35 56.34,36.75 56.53,37.13 C 56.73,37.51 56.83,37.93 56.88,38.30 C 56.93,38.68 56.89,39.05 56.83,39.38 C 56.77,39.70 56.56,40.11 56.51,40.25 Z"/>
+          </svg>
+        </span>
+        <span class="brand-title">SUBSTRATE-MD-1.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a id="nav-install" class="nav-link" href="#install">Install</a>
+        <a id="nav-boot" class="nav-link" href="#boot">Boot &amp; Rescue</a>
+        <a id="nav-verify" class="nav-link" href="#verify">Verify</a>
+        <a id="nav-lan" class="nav-link" href="#lan">Air-Gapped LAN</a>
+        <a id="nav-github" class="nav-link" href="https://github.com/curica-dev/rootless-android-debian-substrate" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" class="btn btn-ghost theme-toggle" type="button" aria-label="Toggle light or dark theme" aria-pressed="false">
+          <span id="theme-toggle-label">Light</span>
+        </button>
+        <a id="header-download-apk" class="btn btn-primary" href="https://github.com/curica-dev/rootless-android-debian-substrate/releases/download/v1.0.0-rc1/mobile-debian.apk">
+          Download APK (340.4 MB)
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- Hero Asymmetric Split (#install) -->
+    <section id="install" class="hero-section">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="kicker">Zero-Root Device Owner Provisioning</p>
+          <h1 class="hero-title">Install Mobile Debian 13.8 via 6-Tap Welcome QR</h1>
+          <p class="hero-subtitle">
+            Provision a factory-reset <code>aarch64</code> Android phone into a native Debian 13.8 ("Trixie" <code>arm64</code>) workstation with zero bootloader unlock. Runs inside Device Owner <code>dev.substrate.debian</code> on a multi-core Linux <code>7.3.8</code> <code>ARCH=um SUBARCH=arm64</code> kernel, <code>Phoc</code> Pure-Wayland GTK4 desktop, and StrongBox+<code>Argon2id</code> LUKS2 <code>/persist</code>—keeping Android Verified Boot intact and 1-Click Stock Restore always ready.
+          </p>
+
+          <div class="compat-bar" aria-label="Hardware and Android compatibility">
+            <span class="compat-item">aarch64</span>
+            <span class="compat-sep" aria-hidden="true">&middot;</span>
+            <span class="compat-item">Android 9.0–17 QPR2</span>
+            <span class="compat-sep" aria-hidden="true">&middot;</span>
+            <span class="compat-item">2–16+ GB RAM</span>
+            <span class="compat-sep" aria-hidden="true">&middot;</span>
+            <span class="compat-item">4 KB &amp; 16 KB Pages</span>
+          </div>
+
+          <h2 class="steps-heading">3-Step Provisioning Sequence</h2>
+          <ol class="steps-list">
+            <li class="step-row">
+              <span class="step-num" aria-hidden="true">01</span>
+              <div>
+                <h3 class="step-title">Factory Reset &amp; Stop at Welcome Screen</h3>
+                <p class="step-desc">Perform a Factory Data Reset on the target <code>aarch64</code> phone and pause on the initial Android Welcome screen before adding any account, PIN, or screen lock.</p>
+              </div>
+            </li>
+            <li class="step-row">
+              <span class="step-num" aria-hidden="true">02</span>
+              <div>
+                <h3 class="step-title">Tap Screen 6 Times &amp; Join Wi-Fi</h3>
+                <p class="step-desc">Tap any blank area of the Welcome screen 6 times to trigger Android Managed Provisioning, then connect to Wi-Fi with access to GitHub Releases (or a local LAN server).</p>
+              </div>
+            </li>
+            <li class="step-row">
+              <span class="step-num" aria-hidden="true">03</span>
+              <div>
+                <h3 class="step-title">Scan Provisioning QR Code &amp; Set First-Boot Passphrase</h3>
+                <p class="step-desc">Scan the QR Pass on this screen. Android verifies the <code>SHA-256</code> APK digest, enrolls <code>DpmAdmin</code> on User 0, boots the Frame-0 swirl, and opens <code>debian-greeter</code> to seal your LUKS2 passphrase.</p>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <aside class="qr-pass-column" aria-label="Android Managed Provisioning QR Pass">
+          <div id="qr-pass-card" class="qr-pass">
+            <div class="qr-pass-header">
+              <div class="qr-pass-kicker">
+                <span class="qr-pass-label">Provisioning QR Pass</span>
+                <span class="qr-pass-pkg">dev.substrate.debian</span>
+              </div>
+              <div class="release-control">
+                <label class="sr-only" for="release-select">Select Release Tag</label>
+                <select id="release-select" class="release-select" aria-label="Select release tag">
+                  <option value="v1.0.0-rc1">v1.0.0-rc1</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="qr-stage">
+              <div class="qr-frame">
+                <img
+                  id="qr-pass-image"
+                  class="qr-image"
+                  src="./substrate-qr.png"
+                  alt="Android 6-tap Managed Provisioning QR code for SUBSTRATE-MD-1.0"
+                  width="808"
+                  height="808"
+                >
+              </div>
+              <p class="qr-scan-hint">Point your Android camera here during 6-tap QR setup</p>
+            </div>
+
+            <div class="qr-pass-meta">
+              <button id="open-fullscreen-qr" class="btn btn-pass-primary" type="button">
+                Full-Screen Scan Mode
+              </button>
+
+              <div class="pass-meta-grid">
+                <div class="pass-meta-item">
+                  <span class="pass-meta-key">Active Tag</span>
+                  <span id="pass-release-tag" class="pass-meta-val">v1.0.0-rc1</span>
+                </div>
+                <div class="pass-meta-item">
+                  <span class="pass-meta-key">APK Size</span>
+                  <span id="pass-apk-bytes" class="pass-meta-val">340,369,083 bytes</span>
+                </div>
+                <div class="pass-meta-item full">
+                  <span class="pass-meta-key">URL-Safe Base64 SHA-256</span>
+                  <span id="pass-checksum-b64" class="pass-meta-val">eA6RmDwEnotjX06rcOd2SDTB9CfY-wfEM9c86i9w2Nw</span>
+                </div>
+              </div>
+
+              <div class="pass-asset-links">
+                <a id="pass-link-apk" class="pass-asset-link" href="https://github.com/curica-dev/rootless-android-debian-substrate/releases/download/v1.0.0-rc1/mobile-debian.apk">mobile-debian.apk</a>
+                <a id="pass-link-qr-png" class="pass-asset-link" href="./substrate-qr.png" download="substrate-qr.png">substrate-qr.png</a>
+                <a id="pass-link-qr-json" class="pass-asset-link" href="./substrate-qr.json" download="substrate-qr.json">substrate-qr.json</a>
+                <a id="pass-link-sha256sums" class="pass-asset-link" href="./SHA256SUMS" download="SHA256SUMS">SHA256SUMS</a>
+              </div>
+
+              <p id="release-status-note" class="release-status-note" aria-live="polite">
+                Verified release assets staged offline (v1.0.0-rc1).
+              </p>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- First-Boot Sequence & Hardware Rescue Reference (#boot) -->
+    <section id="boot" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="section-kicker">Deterministic Boot &amp; Failsafe Control</p>
+            <h2 class="section-title">First-Boot Sequence &amp; Hardware Rescue Reference</h2>
+            <p class="section-lead">
+              Every transition from Managed Provisioning to the Pure-Wayland desktop is verified end-to-end and guarded by hardware chords intercepted before Wayland input forwarding.
+            </p>
+          </div>
+        </div>
+
+        <div class="boot-grid">
+          <article class="phase-card">
+            <div class="phase-top">
+              <span class="phase-index">Phase 01</span>
+              <span class="phase-tag">SetupWizard</span>
+            </div>
+            <h3 class="phase-title">ManagedProvisioning SHA-256</h3>
+            <p class="phase-desc">
+              Android fetches <code>mobile-debian.apk</code>, checks its URL-safe Base64 <code>SHA-256</code> digest, runs <code>GetProvisioningModeActivity</code> &amp; <code>AdminPolicyComplianceActivity</code>, and binds <code>DpmAdmin</code> as User 0 Device Owner.
+            </p>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-top">
+              <span class="phase-index">Phase 02</span>
+              <span class="phase-tag">SUBSTRATE_STAGE=1..5</span>
+            </div>
+            <h3 class="phase-title">Frame-0 #000000 OLED Swirl (Vol-Down Console)</h3>
+            <p class="phase-desc">
+              <code>WorkstationActivity</code> renders pure <code>#000000</code> OLED at <code>0 ms</code> while <code>SUBPQC02</code> (<code>ML-DSA-87</code> + <code>SLH-DSA</code>) and <code>dm-verity</code> verify. Press <strong>Volume Down</strong> to toggle the live <code>[  OK  ]</code> console.
+            </p>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-top">
+              <span class="phase-index">Phase 03</span>
+              <span class="phase-tag">StrongBox + Argon2id</span>
+            </div>
+            <h3 class="phase-title">debian-greeter LUKS2 Seal Setup</h3>
+            <p class="phase-desc">
+              <code>Phoc</code> cross-fades in <code>150 ms</code> into <code>debian-greeter</code>. Set your PIN or passphrase to mix StrongBox <code>HMAC-SHA256</code> with <code>Argon2id</code> via <code>HKDF-SHA512</code> and seal F2FS <code>/persist</code> inside LUKS2.
+            </p>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-top">
+              <span class="phase-index">Phase 04</span>
+              <span class="phase-tag">Pure-Wayland</span>
+            </div>
+            <h3 class="phase-title">Phoc Debian 13.8 Desktop</h3>
+            <p class="phase-desc">
+              <code>debian-greeter</code> pivots to two-lowerdir <code>OverlayFS</code> (<code>/persist/sysdelta.current:/ro</code>) and launches <code>workstation-shell</code>, <code>PipeWire &lt;-&gt; AAudio</code>, and the 11-domain <code>/android</code> FUSE3 bridge.
+            </p>
+          </article>
+        </div>
+
+        <h3 class="subsection-title">Hardware Rescue Chords &amp; 1-Click Stock Restore</h3>
+        <div class="table-wrap">
+          <table class="rescue-table">
+            <thead>
+              <tr>
+                <th scope="col">Trigger / Chord</th>
+                <th scope="col">Subsystem Action</th>
+                <th scope="col">Scope &amp; Behavior</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><kbd class="chord-kbd">Volume Down</kbd> <span class="chord-note">(single press during boot)</span></td>
+                <td class="rescue-scope">Diagnostic Boot Console</td>
+                <td>Toggles real-time <code>[  OK  ]</code> kernel, <code>dm-verity</code>, and <code>SUBSTRATE_STAGE</code> logs over the <code>#000000</code> OLED Frame-0 splash without interrupting boot.</td>
+              </tr>
+              <tr>
+                <td><kbd class="chord-kbd">Power + Volume Up</kbd> <span class="chord-note">(hold 1.5 s)</span></td>
+                <td class="rescue-scope">Focused <code>cgroup.kill</code></td>
+                <td>Dispatches instant zero-fault leaf <code>KILL_FOCUSED</code> to <code>substrate-initd</code> against the active foreground guest app scope in under 5 ms.</td>
+              </tr>
+              <tr>
+                <td><kbd class="chord-kbd">Volume Up + Volume Down</kbd> <span class="chord-note">(hold 4.0 s)</span></td>
+                <td class="rescue-scope">Host Emergency Recovery</td>
+                <td>Releases <code>LockTask</code>, restores Android status bar and USB signaling, and opens the Recovery overlay (Resume LockTask, Force Reboot Debian, Reconnect UID 2000, or Restore Stock Android).</td>
+              </tr>
+              <tr>
+                <td><span class="rescue-scope">1-Click Restore Stock Android</span></td>
+                <td class="rescue-scope">Full Reversible Rollback</td>
+                <td>Accessible via <code>Workstation Settings &rarr; Governor, UID 2000 &amp; OEM</code>, the 4.0 s Recovery overlay, or writing <code>confirm</code> to <code>/android/system/oem/restore</code>. Replays <code>oem_takeover_journal.json</code>, unhides OEM packages, restores launcher/keyguard, and invokes <code>clearDeviceOwnerApp()</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Cryptographic Verification (#verify) -->
+    <section id="verify" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="section-kicker">Supply-Chain Integrity</p>
+            <h2 class="section-title">Cryptographic Verification</h2>
+            <p class="section-lead">
+              Cross-check every staged provisioning asset and verify the 16 KB-aligned, 3-key hybrid <code>v3.2</code> signed APK against <code>SHA256SUMS</code>.
+            </p>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="panel-card">
+            <div class="panel-header">
+              <h3 class="panel-title">Authoritative Checksums (<span id="verify-tag-label">v1.0.0-rc1</span>)</h3>
+            </div>
+
+            <div class="hash-row">
+              <div class="hash-label-bar">
+                <span class="hash-label">mobile-debian.apk SHA-256 (Hex)</span>
+                <button id="copy-sha256-hex" class="btn btn-secondary btn-sm" type="button">Copy SHA-256</button>
+              </div>
+              <div class="hash-box">
+                <code id="verify-sha256-hex" class="hash-value">780e91983c049e8b635f4eab70e7764834c1f427d8fb07c433d73cea2f70d8dc</code>
+              </div>
+            </div>
+
+            <div class="hash-row">
+              <div class="hash-label-bar">
+                <span class="hash-label">Provisioning Checksum (URL-Safe Base64)</span>
+                <button id="copy-checksum-b64" class="btn btn-secondary btn-sm" type="button">Copy Base64</button>
+              </div>
+              <div class="hash-box">
+                <code id="verify-checksum-b64" class="hash-value">eA6RmDwEnotjX06rcOd2SDTB9CfY-wfEM9c86i9w2Nw</code>
+              </div>
+            </div>
+
+            <div class="hash-row">
+              <div class="hash-label-bar">
+                <span class="hash-label">Local Verification Command</span>
+                <button id="copy-verify-cmd" class="btn btn-secondary btn-sm" type="button">Copy Command</button>
+              </div>
+              <pre id="verify-cli-command" class="code-block code-wrap">sha256sum -c SHA256SUMS</pre>
+            </div>
+
+            <div class="staged-sums" aria-label="Staged QR asset digests">
+              <div class="staged-sum-line">
+                <span class="staged-sum-file">substrate-qr.json</span>
+                <code id="verify-qr-json-sha256" class="staged-sum-hex">ea1a8498c6e90fb77e0544fdca2a8b9fe2c9ad003266a9cf63a4349e687a183b</code>
+              </div>
+              <div class="staged-sum-line">
+                <span class="staged-sum-file">substrate-qr.png</span>
+                <code id="verify-qr-png-sha256" class="staged-sum-hex">d1b5d661953e123f8a124420adcfe48c582fcf9c23bdfb66a72b173a530f41fd</code>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <h3 class="panel-title">Provisioning Payload (<code>substrate-qr.json</code>)</h3>
+              <div class="panel-actions">
+                <button id="copy-qr-json" class="btn btn-secondary btn-sm" type="button">Copy JSON</button>
+                <button id="download-qr-json" class="btn btn-primary btn-sm" type="button">Download JSON</button>
+              </div>
+            </div>
+            <pre id="qr-json-viewer" class="code-block code-wrap">{
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME": "dev.substrate.debian/.engine.DpmAdmin",
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION": "https://github.com/curica-dev/rootless-android-debian-substrate/releases/download/v1.0.0-rc1/mobile-debian.apk",
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_CHECKSUM": "eA6RmDwEnotjX06rcOd2SDTB9CfY-wfEM9c86i9w2Nw",
+  "android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED": true,
+  "android.app.extra.PROVISIONING_ALLOW_OFFLINE": true,
+  "android.app.extra.PROVISIONING_SKIP_ENCRYPTION": false
+}</pre>
+            <p class="field-hint">
+              Sets <code>PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED: true</code> and <code>PROVISIONING_SKIP_ENCRYPTION: false</code> so OEM packages can be journaled safely for 1-Click Stock Restore while keeping Android File-Based Encryption active.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Air-Gapped LAN Mode (#lan) -->
+    <section id="lan" class="section section-alt">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="section-kicker">Offline &amp; Private Fork Provisioning</p>
+            <h2 class="section-title">Air-Gapped Local Wi-Fi / LAN Mode</h2>
+            <p class="section-lead">
+              Provision devices without internet access or from a private repository fork by serving <code>mobile-debian.apk</code> over local HTTP while preserving the exact cryptographic checksum.
+            </p>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="panel-card">
+            <div class="field-group">
+              <label class="field-label" for="lan-apk-url">Local LAN Download URL</label>
+              <div class="input-row">
+                <input
+                  id="lan-apk-url"
+                  class="text-input"
+                  type="url"
+                  value="http://192.168.43.1:8080/mobile-debian.apk"
+                  placeholder="http://192.168.43.1:8080/mobile-debian.apk"
+                  spellcheck="false"
+                  autocomplete="off"
+                >
+                <button id="reset-lan-url" class="btn btn-secondary" type="button">Reset</button>
+              </div>
+              <p id="lan-url-hint" class="field-hint">
+                Enter the reachable IP and port of the host serving <code>mobile-debian.apk</code> on the same Wi-Fi or hotspot subnet.
+              </p>
+            </div>
+
+            <div class="hash-row">
+              <div class="hash-label-bar">
+                <span class="hash-label">Host Commands (Serve &amp; Render PNG)</span>
+                <button id="copy-lan-commands" class="btn btn-secondary btn-sm" type="button">Copy Commands</button>
+              </div>
+              <pre id="lan-commands-preview" class="code-block code-wrap">python3 -m http.server 8080 --bind 0.0.0.0
+./tools/gen_qr.sh --apk mobile-debian.apk --url "http://192.168.43.1:8080/mobile-debian.apk"</pre>
+            </div>
+
+            <p class="field-hint">
+              Or download the generated LAN JSON directly and render with <code>qrencode -t PNG -l M -s 8 -o substrate-qr.png &lt; substrate-qr.json</code>.
+            </p>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <h3 class="panel-title">Live Air-Gapped LAN Payload</h3>
+              <div class="panel-actions">
+                <button id="copy-lan-json" class="btn btn-secondary btn-sm" type="button">Copy LAN JSON</button>
+                <button id="download-lan-json" class="btn btn-primary btn-sm" type="button">Download LAN JSON</button>
+              </div>
+            </div>
+            <pre id="lan-json-preview" class="code-block code-wrap">{
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME": "dev.substrate.debian/.engine.DpmAdmin",
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION": "http://192.168.43.1:8080/mobile-debian.apk",
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_CHECKSUM": "eA6RmDwEnotjX06rcOd2SDTB9CfY-wfEM9c86i9w2Nw",
+  "android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED": true,
+  "android.app.extra.PROVISIONING_ALLOW_OFFLINE": true,
+  "android.app.extra.PROVISIONING_SKIP_ENCRYPTION": false
+}</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer id="site-footer" class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-meta">
+        <span>SUBSTRATE-MD-1.0</span>
+        <span>&middot;</span>
+        <span>Package <code>dev.substrate.debian</code></span>
+        <span>&middot;</span>
+        <span>Mobile Debian 13.8 (Trixie arm64)</span>
+      </div>
+      <div class="footer-links">
+        <a id="footer-repo-link" href="https://github.com/curica-dev/rootless-android-debian-substrate" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a id="footer-releases-link" href="https://github.com/curica-dev/rootless-android-debian-substrate/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a id="footer-rc1-link" href="https://github.com/curica-dev/rootless-android-debian-substrate/releases/tag/v1.0.0-rc1" target="_blank" rel="noopener noreferrer">v1.0.0-rc1</a>
+        <a id="footer-sums-link" href="./SHA256SUMS" download="SHA256SUMS">SHA256SUMS</a>
+        <a id="footer-readme-link" href="https://github.com/curica-dev/rootless-android-debian-substrate/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Full-Screen Optical White Scan Mode Overlay -->
+  <div
+    id="fullscreen-qr-modal"
+    class="scan-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="scan-modal-title"
+    hidden
+  >
+    <div class="scan-modal-inner">
+      <div class="scan-modal-topbar">
+        <span id="scan-modal-title" class="scan-modal-badge">SUBSTRATE-MD-1.0 &middot; <span id="modal-release-tag">v1.0.0-rc1</span></span>
+        <button id="close-fullscreen-qr" class="scan-modal-close" type="button">Close (Esc)</button>
+      </div>
+      <div class="scan-modal-frame">
+        <img
+          id="fullscreen-qr-image"
+          class="scan-modal-image"
+          src="./substrate-qr.png"
+          alt="Full-screen Android 6-tap Managed Provisioning QR code"
+          width="808"
+          height="808"
+        >
+      </div>
+      <p class="scan-modal-instructions">
+        On your factory-reset Android Welcome screen, tap 6 times, connect to Wi-Fi, and center this QR code inside the camera reticle.
+      </p>
+      <code id="modal-checksum-b64" class="scan-modal-checksum">SHA-256 (URL-Safe Base64): eA6RmDwEnotjX06rcOd2SDTB9CfY-wfEM9c86i9w2Nw</code>
+    </div>
+  </div>
+
+  <div id="copy-toast" class="copy-toast" role="status" aria-live="polite"></div>
+
+  <script src="./install.js"></script>
+</body>
+</html>

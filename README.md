@@ -19,6 +19,9 @@
 | **Crypto & Verified Boot** | `SUBPQC02` (`ML-DSA-87` + `SLH-DSA-SHAKE-256s`, `SHA-256` `dm-verity` + `BLAKE3-256`, `initramfs` `SHA3-512`), `Argon2id` + StrongBox LUKS2, 3-key APK `v3.2` (`0x70e1c89f`) |
 | **Zero-Sudo Build Toolchain** | `< 120 MB` in `.toolchain/`: Zig `0.17.1`, Android NDK `r29` (`API 28`), `aapt2 9.5.1-16666295`, `r8 9.3.28`, `apksig 9.5.0`, JDK `24+` |
 
+> [!TIP]
+> **Online Installation (Public 6-Tap QR Portal):** Open **[https://curica-dev.github.io/rootless-android-debian-substrate/](https://curica-dev.github.io/rootless-android-debian-substrate/)** (with Full-Screen Scan Mode, SHA-256 verification, and Air-Gapped LAN Helper) or download pre-built assets from the [**`v1.0.0-rc1` GitHub Release**](https://github.com/curica-dev/rootless-android-debian-substrate/releases/tag/v1.0.0-rc1). Scan [`docs/substrate-qr.png`](docs/substrate-qr.png) after tapping a factory-reset Android Welcome screen **6 times** and joining Wi-Fi.
+
 ---
 
 ## 2. Five Non-Negotiable Zero-Root Guarantees
@@ -167,6 +170,12 @@ rootless-android-debian-substrate/
 |   |-- test_pqc_and_hostc.c                   # Host C crypto, KDF, splash, audio & symbiote tests
 |   |-- test_guest_core.c                      # Guest initd, SPA ring, FUSE3 & VFS unit tests
 |   `-- test_java_crypto_and_spake2.java       # Java Ed25519 SPAKE2 & ControlBus/DpmAdmin unit tests
+|-- docs/                                      # Static GitHub Pages 6-tap QR Installation Portal
+|   |-- index.html, styles.css, install.js     # Zero-dependency installation & SHA-256 verification UI
+|   `-- substrate-qr.png, substrate-qr.json, SHA256SUMS  # Verified v1.0.0-rc1 provisioning assets
+|-- .github/workflows/
+|   |-- deploy-pages.yml                       # Publishes docs/ to GitHub Pages
+|   `-- release-candidate.yml                  # Builds full RC kernel, Debian 13.8 rootfs, APK & QR assets
 `-- references/
     |-- README.md                              # Reference index & 54-file blueprint map
     |-- 01-*.md .. 12-*.md                     # Modular subsystem engineering reference guides
@@ -239,10 +248,10 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -Ihost-c -Ihost-c/crypto \
 > [!NOTE]
 > Use `./build-kernel.sh --stub` and `./build-rootfs.sh --smoke-stage` for fast offline CI verification of packaging, ELF alignment, `dm-verity`, and `SUBPQC02` tampering gates. Use `./build-kernel.sh --full` and `./build-rootfs.sh` (without `--smoke-stage`) to produce a bootable real-device APK.
 
-### GitHub Actions Release Candidate Workflow
+### GitHub Actions Workflows (`release-candidate.yml` & `deploy-pages.yml`)
 
-[`.github/workflows/release-candidate.yml`](.github/workflows/release-candidate.yml) builds full real-device Release Candidates on `ubuntu-24.04` (host unit tests, full Linux `7.3.8` `ARCH=um SUBARCH=arm64` kernel via `./build-kernel.sh --full`, all 13 `aarch64` guest ELFs, full Debian `13.8` "Trixie" `arm64` SquashFS + `dm-verity` + `SUBPQC02` via `./build-rootfs.sh`, `16 KB`-aligned 3-key `v3.2` `mobile-debian.apk`, `substrate-qr.{png,json}`, and `SHA256SUMS`):
-
+- [`.github/workflows/release-candidate.yml`](.github/workflows/release-candidate.yml) builds full real-device Release Candidates on `ubuntu-24.04` (host unit tests, full Linux `7.3.8` `ARCH=um SUBARCH=arm64` kernel via `./build-kernel.sh --full`, all 13 `aarch64` guest ELFs, full Debian `13.8` "Trixie" `arm64` SquashFS + `dm-verity` + `SUBPQC02` via `./build-rootfs.sh`, `16 KB`-aligned 3-key `v3.2` `mobile-debian.apk`, `substrate-qr.{png,json}`, and `SHA256SUMS`). The published `v1.0.0-rc1` build is available on the [**`v1.0.0-rc1` GitHub Release**](https://github.com/curica-dev/rootless-android-debian-substrate/releases/tag/v1.0.0-rc1).
+- [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) deploys [`docs/`](docs/) to the **[Online 6-Tap QR Installation & Verification Portal](https://curica-dev.github.io/rootless-android-debian-substrate/)**.
 - **Triggering a Release Candidate:**
   - **Tag push:** Push any `v*` tag (e.g., `git tag v1.0.0-rc1 && git push origin v1.0.0-rc1`); tags containing `-rc`, `-alpha`, or `-beta` automatically mark the GitHub Release as `prerelease: true`.
   - **Manual dispatch:** Run via the GitHub Actions UI or CLI:
@@ -253,21 +262,24 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -Ihost-c -Ihost-c/crypto \
       -f publish_release=true
     ```
 - **Persistent OTA Signing Keys (`SUBSTRATE_SIGNING_KEYS_B64`):** Optionally set the `SUBSTRATE_SIGNING_KEYS_B64` repository secret to a Base64-encoded `.tar.gz` (or `.tar`) archive of `.toolchain/keys/` (`substrate_legacy_p384.p12`, `substrate_hybrid_p384.p12`, `substrate_hybrid_mldsa87.p12`, `mldsa87.{pk,sk}`, `slhdsa256s.{pk,sk}`) so successive RCs preserve signing key continuity across OTA updates. When unset, the workflow generates fresh ephemeral keys per run.
-- **Public HTTPS QR vs. Private Repository LAN HTTP QR:** When the repository is **public**, `substrate-qr.png` attached to the GitHub Release works directly during 6-tap provisioning over public HTTPS. When testing from a **private** repository, Android Managed Provisioning cannot authenticate to private release assets—download `mobile-debian.apk`, serve it over local Wi-Fi/hotspot HTTP (`python3 -m http.server 8080`), and regenerate a LAN QR with `./tools/gen_qr.sh --apk mobile-debian.apk --url http://<LAN-IP>:8080/mobile-debian.apk`.
 
 ---
 
 ## 7. 6-Tap QR Provisioning, On-Device CLI & Reversibility
 
-### Generating & Scanning the Device Owner QR Code
+### Online Portal & Scanning the Device Owner QR Code (`v1.0.0-rc1`)
 
-1. Host `build/mobile-debian.apk` over HTTPS or local LAN HTTP, then generate the provisioning JSON and QR PNG:
+1. Open the **[Online 6-Tap QR Installation Portal](https://curica-dev.github.io/rootless-android-debian-substrate/)** (or the [**`v1.0.0-rc1` GitHub Release**](https://github.com/curica-dev/rootless-android-debian-substrate/releases/tag/v1.0.0-rc1)), which hosts the verified `substrate-qr.png` (and Full-Screen Scan Mode):
+
+   ![SUBSTRATE-MD-1.0 6-Tap Provisioning QR](docs/substrate-qr.png)
+
+2. On a **factory-reset `aarch64` Android device** at the initial **Welcome** screen, **tap the screen 6 times** to launch Android Managed Provisioning and connect to Wi-Fi.
+3. Scan the QR code above. Android downloads `mobile-debian.apk` over public HTTPS, verifies its `SHA-256` checksum against [`docs/SHA256SUMS`](docs/SHA256SUMS), enrolls `dev.substrate.debian/.engine.DpmAdmin` as Device Owner on headless User 0, and boots directly into the `#000000` OLED Frame-0 swirl and `debian-greeter`.
+4. **Air-Gapped Offline / Private Fork Mode:** If provisioning without internet access or from a private fork, serve `mobile-debian.apk` over local Wi-Fi/hotspot HTTP (`python3 -m http.server 8080 --bind 0.0.0.0`) and generate a LAN QR code with [`tools/gen_qr.sh`](tools/gen_qr.sh) (or via the portal's interactive Air-Gapped LAN Helper):
    ```bash
-   ./tools/gen_qr.sh --apk build/mobile-debian.apk --url https://your-host/mobile-debian.apk --out-dir build/qr
+   ./tools/gen_qr.sh --apk build/mobile-debian.apk --url http://<LAN-IP>:8080/mobile-debian.apk --out-dir build/qr
    ```
-   (Omitting `--url` defaults to `http://192.168.43.1:8080/mobile-debian.apk`; outputs `build/qr/substrate-qr.json` and `build/qr/substrate-qr.png`. For GitHub Releases from a private repository, download `mobile-debian.apk` locally, serve it via HTTP on the same LAN, and regenerate the QR with `--url http://<LAN-IP>:8080/mobile-debian.apk`.)
-2. On a **factory-reset Android device** at the initial **Welcome** screen, **tap the screen 6 times** to launch Android Managed Provisioning.
-3. Connect to Wi-Fi and scan `build/qr/substrate-qr.png`. Android downloads `mobile-debian.apk`, verifies its SHA-256 checksum, enrolls `dev.substrate.debian/.engine.DpmAdmin` as Device Owner on headless User 0, and boots directly into the `#000000` OLED Frame-0 swirl and `debian-greeter`.
+   (Omitting `--url` defaults to `http://192.168.43.1:8080/mobile-debian.apk`; outputs `build/qr/substrate-qr.json` and `build/qr/substrate-qr.png`.)
 
 ### On-Device Guest CLI Tools
 

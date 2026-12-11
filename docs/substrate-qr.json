@@ -1,0 +1,8 @@
+{
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME": "dev.substrate.debian/.engine.DpmAdmin",
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_DOWNLOAD_LOCATION": "https://github.com/curica-dev/rootless-android-debian-substrate/releases/download/v1.0.0-rc1/mobile-debian.apk",
+  "android.app.extra.PROVISIONING_DEVICE_ADMIN_PACKAGE_CHECKSUM": "eA6RmDwEnotjX06rcOd2SDTB9CfY-wfEM9c86i9w2Nw",
+  "android.app.extra.PROVISIONING_LEAVE_ALL_SYSTEM_APPS_ENABLED": true,
+  "android.app.extra.PROVISIONING_ALLOW_OFFLINE": true,
+  "android.app.extra.PROVISIONING_SKIP_ENCRYPTION": false
+}

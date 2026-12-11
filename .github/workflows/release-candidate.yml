@@ -471,6 +471,17 @@ jobs:
 
               Zero-root userspace substrate that transforms locked-bootloader `aarch64` Android smartphones (Android 9.0 Pie API 28 through Android 17 QPR2 API 37.2) into native **Mobile Debian 13.8 ("Trixie" `arm64`)** workstations immediately after a factory reset and 6-tap Welcome screen QR scan.
 
+              > **Online 6-Tap QR Installation Portal:** [https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/](https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/) — includes Full-Screen Scan Mode, SHA-256 verification, and an interactive air-gapped LAN helper.
+
+              ## 6-Tap Welcome QR Onboarding (Public HTTPS Scan)
+
+              ![6-Tap Welcome Provisioning QR](https://github.com/${{ github.repository }}/releases/download/__RELEASE_TAG__/substrate-qr.png)
+
+              1. Perform a **Factory Data Reset** on the target `aarch64` Android device and stop on the initial **Welcome** screen.
+              2. **Tap the Welcome screen 6 times** to start Android Managed Provisioning, then connect to Wi-Fi.
+              3. **Scan `substrate-qr.png` above** (or open the [Online Installation Portal](https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/) for full-screen scan mode). Android downloads `mobile-debian.apk` directly over public HTTPS, verifies its `SHA-256` checksum, enrolls `dev.substrate.debian/.engine.DpmAdmin`, and boots into `debian-greeter`.
+              4. **Air-Gapped Offline / Private Fork Option:** For air-gapped networks or private forks without public release access, download `mobile-debian.apk`, serve it over local HTTP (`python3 -m http.server 8080 --bind 0.0.0.0`), and generate a LAN QR code via `./tools/gen_qr.sh --apk mobile-debian.apk --url http://<LAN-IP>:8080/mobile-debian.apk` (or the portal's LAN helper).
+
               ## Artifact Contents
               - **`mobile-debian.apk`** (`__APK_BYTES__` bytes): Single Device Owner APK (`dev.substrate.debian`), `16 KB` page-aligned (`zipalign -c -P 16 -v 4`, `PT_LOAD=16KB`, `PT_TLS/RELRO>=64B`), and 3-key signed (`v2` + `v3` + `v3.1` + Android 17 hybrid `v3.2` `0x70e1c89f` with `ML-DSA-87` + `SHA384withECDSA`).
               - **Full Linux `7.3.8` `ARCH=um SUBARCH=arm64` Kernel** (`libuml_kernel.so`, `__KERNEL_BYTES__` bytes): Static `aarch64-linux-musl` User-Mode Linux kernel with 2–4 vCPU SMP, ADPF vCPU 0 RT shield, 3-tier `seccomp`/`ptrace` probe, ARMv9 PAC/SVE signal frames, and `memfd` page reporting.
@@ -480,16 +491,6 @@ jobs:
               ```text
               __SUMS__
               ```
-
-              ## 6-Tap Welcome QR Onboarding
-              1. Perform a **Factory Data Reset** on the target `aarch64` Android device and stop on the initial **Welcome** screen.
-              2. **Tap the Welcome screen 6 times** to start Android Managed Provisioning, then connect to Wi-Fi.
-              3. **Public vs. Private Repository QR:**
-                 - **Public repository:** Scan **`substrate-qr.png`** directly from this release — Android downloads `mobile-debian.apk` over public HTTPS and verifies its `SHA-256` checksum.
-                 - **Private repository:** Android Managed Provisioning cannot authenticate to private GitHub Release URLs. Download `mobile-debian.apk` to a host on the same Wi-Fi/hotspot LAN, serve it over HTTP (e.g. `python3 -m http.server 8080`), and generate a LAN QR code before scanning:
-                   ```bash
-                   ./tools/gen_qr.sh --apk mobile-debian.apk --url http://<LAN-IP>:8080/mobile-debian.apk
-                   ```
 
               ## Hardware Emergency Chords & 1-Click Restore Stock Android
               - **`Power + Volume Up` (`1.5 s`):** Instant zero-fault leaf `cgroup.kill` (`KILL_FOCUSED`) against the active foreground guest app scope.
