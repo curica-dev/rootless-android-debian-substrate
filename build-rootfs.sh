@@ -23,22 +23,9 @@ for arg in "$@"; do
 done
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/etc/dpkg/dpkg.cfg.d" "$STAGE/etc/apt/apt.conf.d" \
-         "$STAGE/etc/apt/sources.list.d" "$STAGE/etc/ssl/openssl.cnf.d" \
-         "$STAGE/etc/phosh"
+mkdir -p "$OUT"
 
-# 1. Keep future apt installations compact on 16-32 GB smartphones
-cat << 'EOF' > "$STAGE/etc/dpkg/dpkg.cfg.d/01-mobile-lean"
-path-exclude=/usr/share/doc/*
-path-exclude=/usr/share/man/*
-path-exclude=/usr/share/info/*
-path-exclude=/usr/share/locale/*
-path-include=/usr/share/locale/en*
-path-include=/usr/share/locale/pt*
-path-include=/usr/share/locale/locale.alias
-EOF
-
-# 2. Assemble pure-Wayland GTK4/Libadwaita Debian 13.8 (Trixie) arm64 userland without root
+# 1. Assemble pure-Wayland GTK4/Libadwaita Debian 13.8 (Trixie) arm64 userland
 if [ "$SMOKE_STAGE" -eq 1 ]; then
     echo "[build-rootfs] --smoke-stage mode: staging deterministic rootfs skeleton (skipping WAN mmdebstrap)."
     mkdir -p "$STAGE/sbin" "$STAGE/usr/bin" "$STAGE/usr/lib/aarch64-linux-gnu/spa-0.2/substrate" \
@@ -67,6 +54,13 @@ else
 
     mmdebstrap --mode="$MM_MODE" --variant=minbase --arch=arm64 \
         --aptopt='Apt::Install-Recommends "false"' \
+        --dpkgopt='path-exclude=/usr/share/doc/*' \
+        --dpkgopt='path-exclude=/usr/share/man/*' \
+        --dpkgopt='path-exclude=/usr/share/info/*' \
+        --dpkgopt='path-exclude=/usr/share/locale/*' \
+        --dpkgopt='path-include=/usr/share/locale/en*' \
+        --dpkgopt='path-include=/usr/share/locale/pt*' \
+        --dpkgopt='path-include=/usr/share/locale/locale.alias' \
         --include="dbus,fuse3,cryptsetup-bin,f2fs-tools,rsync,locales,tzdata,\
 ca-certificates,openssl,openssh-client,openssh-server,iproute2,passt,dnsmasq-base,avahi-daemon,\
 bash,coreutils,jq,curl,zstd,phoc,phosh-osk-stub,squeekboard,libgtk-4-1,libadwaita-1-0,\
@@ -80,6 +74,21 @@ mesa-vulkan-drivers,fonts-cantarell,adwaita-icon-theme" \
         "deb http://security.debian.org/debian-security trixie-security main" \
         "deb http://deb.debian.org/debian trixie-backports main"
 fi
+
+# 2. Keep future apt installations compact on 16-32 GB smartphones
+mkdir -p "$STAGE/etc/dpkg/dpkg.cfg.d" "$STAGE/etc/apt/apt.conf.d" \
+         "$STAGE/etc/apt/sources.list.d" "$STAGE/etc/ssl/openssl.cnf.d" \
+         "$STAGE/etc/phosh"
+cat << 'EOF' > "$STAGE/etc/dpkg/dpkg.cfg.d/01-mobile-lean"
+path-exclude=/usr/share/doc/*
+path-exclude=/usr/share/man/*
+path-exclude=/usr/share/info/*
+path-exclude=/usr/share/locale/*
+path-include=/usr/share/locale/en*
+path-include=/usr/share/locale/pt*
+path-include=/usr/share/locale/locale.alias
+EOF
+rm -f "$STAGE/etc/dpkg/dpkg.cfg.d/99mmdebstrap"
 
 # 3. Configure DEB822 sources and automatic post-apt atomic sysdelta flush hook
 cat << 'EOF' > "$STAGE/etc/apt/sources.list.d/debian.sources"
