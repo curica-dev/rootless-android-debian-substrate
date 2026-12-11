@@ -298,7 +298,7 @@ public class WorkstationActivity extends Activity
             dismissExternalPresentation();
             setOledCurtain(false);
         }
-        ControlBus.emitEvent("ui/display", "EXTERNAL_DISPLAY",
+        ControlBus.emitEvent("system", "EXTERNAL_DISPLAY",
                 BootOrchestrator.getInstance(this).getDisplayInfoJson());
     }
 
@@ -337,6 +337,28 @@ public class WorkstationActivity extends Activity
         if (externalConnected) {
             setOledCurtain("native_curtain".equals(mode));
         }
+    }
+
+    public void setRefreshHz(final int hz) {
+        if (hz != 60 && hz != 90 && hz != 120) return;
+        this.refreshHz = hz;
+        ResourceGovernor.getInstance(this).setActiveRefreshHz(hz);
+        runOnUiThread(() -> {
+            try {
+                android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.preferredRefreshRate = (float) hz;
+                getWindow().setAttributes(lp);
+            } catch (Throwable ignored) {}
+        });
+        ControlBus.emitEvent("system", "DISPLAY_CHANGED",
+                BootOrchestrator.getInstance(this).getDisplayInfoJson());
+    }
+
+    public void setDensityDpi(int dpi) {
+        if (dpi < 120 || dpi > 960) return;
+        this.densityDpi = dpi;
+        ControlBus.emitEvent("system", "DISPLAY_CHANGED",
+                BootOrchestrator.getInstance(this).getDisplayInfoJson());
     }
 
     public int getPanelWidth() { return panelWidth; }

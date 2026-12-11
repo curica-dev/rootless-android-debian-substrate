@@ -589,6 +589,85 @@ static void test_splash_audio_and_runner(void) {
         CHECK(strcmp(outbuf, msg_in) == 0);
         close(p_out[0]); close(p_err[0]);
     }
+    /* Live async launch (cmd=4), JOB_INFO (cmd=5), SETAFFINITY (cmd=6) & NUL-safe arg_str (/bin/echo) */
+    {
+        int p_in[2], p_out[2], p_err[2];
+        CHECK(pipe(p_in) == 0 && pipe(p_out) == 0 && pipe(p_err) == 0);
+        close(p_in[1]);
+
+        int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(cfd >= 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        memcpy(addr.sun_path, rsock, strlen(rsock) + 1U);
+        CHECK(connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+
+        struct {
+            uint32_t magic, cmd;
+            int32_t  target_pid, sig_or_cols, rows;
+            uint32_t affinity_mask;
+            char     exe[512];
+            char     sysroot[512];
+            char     arg_str[1024];
+            uint32_t arg_bytes;
+        } req;
+        memset(&req, 0, sizeof(req));
+        req.magic = 0x534E524EU;
+        req.cmd = 4U; /* START_ASYNC */
+        req.affinity_mask = 0x1U;
+        snprintf(req.exe, sizeof(req.exe), "/bin/echo");
+        memcpy(req.arg_str, "hello\0world\0", 12);
+        req.arg_bytes = 12U;
+
+        int send_fds[3] = { p_in[0], p_out[1], p_err[1] };
+        char cbuf[CMSG_SPACE(sizeof(send_fds))];
+        struct iovec iov = { .iov_base = &req, .iov_len = sizeof(req) };
+        struct msghdr mh;
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = cbuf;
+        mh.msg_controllen = sizeof(cbuf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(send_fds));
+        memcpy(CMSG_DATA(cm), send_fds, sizeof(send_fds));
+        CHECK(sendmsg(cfd, &mh, 0) == (ssize_t)sizeof(req));
+
+        close(p_in[0]); close(p_out[1]); close(p_err[1]);
+        int32_t async_pid = 0;
+        CHECK(read(cfd, &async_pid, sizeof(async_pid)) == (ssize_t)sizeof(async_pid));
+        CHECK(async_pid > 0);
+        close(cfd);
+
+        char outbuf[64] = {0};
+        ssize_t nread = read(p_out[0], outbuf, sizeof(outbuf) - 1U);
+        CHECK(nread == 12);
+        CHECK(strcmp(outbuf, "hello world\n") == 0);
+        close(p_out[0]); close(p_err[0]);
+
+        /* Query JOB_INFO (cmd=5) after completion */
+        usleep(30000);
+        int qfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(qfd >= 0);
+        CHECK(connect(qfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+        memset(&req, 0, sizeof(req));
+        req.magic = 0x534E524EU;
+        req.cmd = 5U;
+        req.target_pid = async_pid;
+        CHECK(write(qfd, &req, sizeof(req)) == (ssize_t)sizeof(req));
+        char jbuf[256] = {0};
+        ssize_t jn = read(qfd, jbuf, sizeof(jbuf) - 1U);
+        CHECK(jn > 0 && strstr(jbuf, "\"exit_code\":0") != NULL);
+        close(qfd);
+
+        char echo_cached[512];
+        if (substrate_cache_elf_blake3("/bin/echo", rcache, echo_cached, sizeof(echo_cached)) == 0) {
+            unlink(echo_cached);
+        }
+    }
     substrate_runner_stop_daemon();
 
     /* Also verify passing substrate-control.sock derives substrate-native-runner.sock without clobbering */

@@ -148,6 +148,10 @@ public class SubstrateMediaService extends Service {
         }
     }
 
+    private final java.util.concurrent.ScheduledExecutorService adpfTidMonitor =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+    private volatile int enrolledAudioTid = 0;
+
     public synchronized boolean startAudioBridge(
             ParcelFileDescriptor shmPfd,
             ParcelFileDescriptor eventPfd,
@@ -162,12 +166,23 @@ public class SubstrateMediaService extends Service {
         try {
             int shmFd = shmPfd.detachFd();
             int evFd = eventPfd.detachFd();
-            long h = SubstrateApp.nativeAudioStartBridge(shmFd, evFd, this.sampleRateHz, this.quantumFrames);
+            final long h = SubstrateApp.nativeAudioStartBridge(shmFd, evFd, this.sampleRateHz, this.quantumFrames);
             if (h != 0L) {
                 audioBridgeHandle = h;
                 int cbTid = SubstrateApp.nativeAudioGetCallbackTid(h);
                 if (cbTid > 0) {
+                    enrolledAudioTid = cbTid;
                     ResourceGovernor.getInstance(this).setAudioCallbackTid(cbTid);
+                }
+                for (long delayMs : new long[] { 50L, 200L, 500L, 1500L }) {
+                    adpfTidMonitor.schedule(() -> {
+                        if (audioBridgeHandle != h || !SubstrateApp.isNativeLoaded()) return;
+                        int liveTid = SubstrateApp.nativeAudioGetCallbackTid(h);
+                        if (liveTid > 0 && liveTid != enrolledAudioTid) {
+                            enrolledAudioTid = liveTid;
+                            ResourceGovernor.getInstance(SubstrateMediaService.this).setAudioCallbackTid(liveTid);
+                        }
+                    }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
                 }
                 return true;
             }
@@ -186,6 +201,7 @@ public class SubstrateMediaService extends Service {
                 SubstrateApp.nativeAudioStopBridge(audioBridgeHandle);
             } catch (Throwable ignored) {}
             audioBridgeHandle = 0L;
+            enrolledAudioTid = 0;
             ResourceGovernor.getInstance(this).setAudioCallbackTid(0);
         }
     }

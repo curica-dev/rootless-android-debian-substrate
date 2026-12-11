@@ -5,7 +5,7 @@
  * (no external libfuse3.so dependency; compiles static musl aarch64 cleanly).
  *
  * Guarantees:
- *  - Exposes ALL 11 /android/* domains (system, settings, native, apk, telephony,
+ *  - Exposes ALL 11 /android/<domain> trees (system, settings, native, apk, telephony,
  *    net, bluetooth, ui, hw, security, storage) with every node from references/08
  *  - Sets /sys/module/fuse/parameters/enable_uring = 1 + io_uring mount options
  *  - FOPEN_DIRECT_IO on all synthetic JSON/control nodes
@@ -278,40 +278,102 @@ static size_t json_escape_str(const char *src, size_t slen, char *dst, size_t ca
     return o;
 }
 
+static const char *abfs_json_skip_ws(const char *p) {
+    while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *abfs_json_skip_str(const char *p) {
+    if (!p || *p != '"') return p;
+    p++;
+    while (*p) {
+        if (*p == '\\' && p[1]) { p += 2; continue; }
+        if (*p == '"') return p + 1;
+        p++;
+    }
+    return p;
+}
+
+static const char *abfs_json_skip_val(const char *p) {
+    p = abfs_json_skip_ws(p);
+    if (!p || !*p) return p;
+    if (*p == '"') return abfs_json_skip_str(p);
+    if (*p == '{' || *p == '[') {
+        char open_c = *p, close_c = (*p == '{') ? '}' : ']';
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') { p = abfs_json_skip_str(p); continue; }
+            if (*p == open_c) depth++;
+            else if (*p == close_c) { depth--; p++; if (depth <= 0) return p; continue; }
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static const char *abfs_json_find_top_field(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    const char *p = abfs_json_skip_ws(json);
+    if (*p != '{') return NULL;
+    p++;
+    size_t klen = strlen(key);
+    while (*p) {
+        p = abfs_json_skip_ws(p);
+        if (*p == '}') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') break;
+        const char *ks = p + 1;
+        const char *ke = abfs_json_skip_str(p);
+        size_t slen = (ke > ks) ? (size_t)(ke - ks - 1) : 0;
+        p = abfs_json_skip_ws(ke);
+        if (*p != ':') break;
+        p = abfs_json_skip_ws(p + 1);
+        if (slen == klen && strncmp(ks, key, klen) == 0) {
+            return p;
+        }
+        p = abfs_json_skip_val(p);
+    }
+    return NULL;
+}
+
 static int json_parse_int64(const char *json, const char *key, int64_t *out) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return -1;
-    p += strlen(pat);
-    while (*p == ' ' || *p == ':' || *p == '\t') p++;
-    if (*p != '-' && !isdigit((unsigned char)*p)) return -1;
+    const char *p = abfs_json_find_top_field(json, key);
+    if (!p || (*p != '-' && !isdigit((unsigned char)*p))) return -1;
     *out = strtoll(p, NULL, 10);
     return 0;
 }
 
 static int json_parse_bool(const char *json, const char *key, int *out) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
+    const char *p = abfs_json_find_top_field(json, key);
     if (!p) return -1;
-    p += strlen(pat);
-    while (*p == ' ' || *p == ':' || *p == '\t') p++;
     if (strncmp(p, "true", 4) == 0) { *out = 1; return 0; }
     if (strncmp(p, "false", 5) == 0) { *out = 0; return 0; }
     return -1;
 }
 
+static int abfs_hex4(const char *p, uint32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)p[i];
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = (v << 4) | (uint32_t)d;
+    }
+    *out = v;
+    return 0;
+}
+
 static ssize_t json_parse_string_alloc(const char *json, const char *key, char **out_str) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return -1;
-    p += strlen(pat);
-    while (*p == ' ' || *p == ':' || *p == '\t') p++;
-    if (*p != '"') return -1;
+    const char *p = abfs_json_find_top_field(json, key);
+    if (!p || *p != '"') return -1;
     p++;
-    size_t cap = strlen(p) + 1;
+    size_t cap = strlen(p) + 4;
     char *buf = malloc(cap);
     if (!buf) return -ENOMEM;
     size_t o = 0;
@@ -319,15 +381,35 @@ static ssize_t json_parse_string_alloc(const char *json, const char *key, char *
         if (*p == '\\' && p[1]) {
             p++;
             switch (*p) {
-            case 'n': buf[o++] = '\n'; break;
-            case 'r': buf[o++] = '\r'; break;
-            case 't': buf[o++] = '\t'; break;
-            case '\\': buf[o++] = '\\'; break;
-            case '"': buf[o++] = '"'; break;
-            case '/': buf[o++] = '/'; break;
-            default: buf[o++] = *p; break;
+            case 'n': buf[o++] = '\n'; p++; break;
+            case 'r': buf[o++] = '\r'; p++; break;
+            case 't': buf[o++] = '\t'; p++; break;
+            case 'b': buf[o++] = '\b'; p++; break;
+            case 'f': buf[o++] = '\f'; p++; break;
+            case '\\': buf[o++] = '\\'; p++; break;
+            case '"': buf[o++] = '"'; p++; break;
+            case '/': buf[o++] = '/'; p++; break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (p[1] && p[2] && p[3] && p[4] && abfs_hex4(p + 1, &cp) == 0) {
+                    if (cp < 0x80U) {
+                        buf[o++] = (char)cp;
+                    } else if (cp < 0x800U) {
+                        buf[o++] = (char)(0xC0U | (cp >> 6));
+                        buf[o++] = (char)(0x80U | (cp & 0x3FU));
+                    } else {
+                        buf[o++] = (char)(0xE0U | (cp >> 12));
+                        buf[o++] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+                        buf[o++] = (char)(0x80U | (cp & 0x3FU));
+                    }
+                    p += 5;
+                } else {
+                    buf[o++] = *p++;
+                }
+                break;
             }
-            p++;
+            default: buf[o++] = *p++; break;
+            }
         } else {
             buf[o++] = *p++;
         }
@@ -338,7 +420,7 @@ static ssize_t json_parse_string_alloc(const char *json, const char *key, char *
 }
 
 /* =========================================================================
- * Complete 11-Domain /android/* VFS Registry & Path Resolver
+ * Complete 11-Domain /android/<domain> VFS Registry & Path Resolver
  * ========================================================================= */
 
 typedef enum {
@@ -638,7 +720,7 @@ static int abfs_resolve_vpath(const char *vpath, const char *hostfs_root, abfs_v
         if (strcmp(sub, "cores") == 0) {
             out->kind = ABFS_KIND_FILE_RW; out->mode = 0644; return 0;
         }
-        if (strcmp(sub, "stop") == 0 || strcmp(sub, "kill") == 0) {
+        if (strcmp(sub, "stop") == 0 || strcmp(sub, "kill") == 0 || strcmp(sub, "winch") == 0) {
             out->kind = ABFS_KIND_FILE_WO; out->mode = 0200; return 0;
         }
         if (strcmp(sub, "io") == 0) {
@@ -668,7 +750,7 @@ static int abfs_resolve_vpath(const char *vpath, const char *hostfs_root, abfs_v
         if (strcmp(sub, "info.json") == 0 || strcmp(sub, "state") == 0) {
             out->kind = ABFS_KIND_FILE_RO; out->mode = 0444; return 0;
         }
-        if (strcmp(sub, "icon.png") == 0) {
+        if (strcmp(sub, "icon.png") == 0 || strcmp(sub, "fb") == 0) {
             out->kind = ABFS_KIND_FILE_RO; out->mode = 0444; out->is_binary = 1; return 0;
         }
         if (strcmp(sub, "tier") == 0 || strcmp(sub, "freeze") == 0) {
@@ -878,6 +960,7 @@ typedef struct abfs_stream_state {
     int refcnt;
     pthread_t pump_th;
     int pump_started;
+    int pump_exited;
     struct abfs_stream_state *next;
 } abfs_stream_state_t;
 
@@ -937,6 +1020,7 @@ typedef struct {
     uint64_t rpc_id_seq;
     uint64_t hb_seq;
     pthread_t hb_th;
+    pthread_t initd_fwd_th;
 } abfs_ctx_t;
 
 static uint64_t abfs_now_ms(void) {
@@ -966,12 +1050,32 @@ static int abfs_connect_controlbus(const char *sock_path, int timeout_ms) {
     return fd;
 }
 
+static int abfs_deadline_for_vpath(const abfs_ctx_t *ctx, const char *vpath) {
+    if (!vpath) return ctx->rpc_deadline_ms;
+    if (strcmp(vpath, "/security/luks_seal") == 0 ||
+        strcmp(vpath, "/native/start") == 0 ||
+        strcmp(vpath, "/native/exec") == 0) {
+        return 5000;
+    }
+    size_t vlen = strlen(vpath);
+    if (strncmp(vpath, "/telephony/sims/", 16) == 0 && vlen > 5 &&
+        strcmp(vpath + vlen - 5, "/ussd") == 0) {
+        return 5000;
+    }
+    if (strncmp(vpath, "/apk/packages/", 14) == 0 && vlen > 6 &&
+        strcmp(vpath + vlen - 6, "/start") == 0) {
+        return 5000;
+    }
+    return ctx->rpc_deadline_ms;
+}
+
 static int abfs_rpc_call(abfs_ctx_t *ctx, const char *op, const char *vpath,
                          const uint8_t *in_data, size_t in_len, int in_b64,
                          uint8_t **out_data, size_t *out_len) {
     if (out_data) *out_data = NULL;
     if (out_len) *out_len = 0;
 
+    int deadline_ms = abfs_deadline_for_vpath(ctx, vpath);
     uint64_t id = __atomic_fetch_add(&ctx->rpc_id_seq, 1, __ATOMIC_RELAXED) + 1;
     char full_path[PATH_MAX];
     snprintf(full_path, sizeof(full_path), "/android%s",
@@ -997,7 +1101,7 @@ static int abfs_rpc_call(abfs_ctx_t *ctx, const char *op, const char *vpath,
                            in_b64 ? "true" : "false");
     free(esc_data);
 
-    int fd = abfs_connect_controlbus(ctx->control_sock, ctx->rpc_deadline_ms);
+    int fd = abfs_connect_controlbus(ctx->control_sock, deadline_ms);
     if (fd < 0) {
         free(req);
         return fd;
@@ -1017,11 +1121,11 @@ static int abfs_rpc_call(abfs_ctx_t *ctx, const char *op, const char *vpath,
     }
     free(req);
 
-    /* Read newline-delimited response strictly within rpc_deadline_ms */
+    /* Read newline-delimited response strictly within deadline_ms */
     size_t rcap = 8192, rlen = 0;
     char *rbuf = malloc(rcap);
     if (!rbuf) { close(fd); return -ENOMEM; }
-    uint64_t deadline = abfs_now_ms() + (uint64_t)ctx->rpc_deadline_ms;
+    uint64_t deadline = abfs_now_ms() + (uint64_t)deadline_ms;
 
     for (;;) {
         uint64_t now = abfs_now_ms();
@@ -1141,6 +1245,15 @@ static void abfs_notify_poll_wakeup(abfs_ctx_t *ctx, uint64_t kh) {
     (void)write(ctx->fuse_fd, &msg, sizeof(msg));
 }
 
+static int abfs_is_long_lived_stream(const char *vpath) {
+    if (!vpath) return 0;
+    size_t len = strlen(vpath);
+    if (len >= 7 && strcmp(vpath + len - 7, "/events") == 0) return 1;
+    if (len >= 16 && strcmp(vpath + len - 16, "/sms_inbox.jsonl") == 0) return 1;
+    if (strcmp(vpath, "/hw/gnss/nmea") == 0) return 1;
+    return 0;
+}
+
 static void *abfs_stream_pump_thread(void *arg) {
     struct {
         abfs_ctx_t *ctx;
@@ -1150,43 +1263,69 @@ static void *abfs_stream_pump_thread(void *arg) {
     abfs_stream_state_t *st = pack->st;
     free(pack);
 
-    int fd = abfs_connect_controlbus(ctx->control_sock, 1000);
-    if (fd >= 0) {
-        char req[512], esc[512], full[PATH_MAX];
-        snprintf(full, sizeof(full), "/android%s", st->vpath);
-        json_escape_str(full, strlen(full), esc, sizeof(esc));
-        uint64_t id = __atomic_fetch_add(&ctx->rpc_id_seq, 1, __ATOMIC_RELAXED) + 1;
-        int n = snprintf(req, sizeof(req),
-                         "{\"id\":%llu,\"op\":\"OPEN_STREAM\",\"path\":\"%s\",\"data\":\"\",\"b64\":false}\n",
-                         (unsigned long long)id, esc);
-        if (write(fd, req, (size_t)n) > 0) {
-            uint8_t buf[4096];
-            while (ctx->running && st->active) {
-                struct pollfd pfd = { .fd = fd, .events = POLLIN };
-                int pr = poll(&pfd, 1, 250);
-                if (pr < 0) { if (errno == EINTR) continue; break; }
-                if (pr == 0) continue;
-                ssize_t r = read(fd, buf, sizeof(buf));
-                if (r <= 0) break;
-                uint64_t kh = 0;
-                abfs_ring64_write(&st->rb, buf, (size_t)r, &kh);
-                if (kh != 0) abfs_notify_poll_wakeup(ctx, kh);
+    int long_lived = abfs_is_long_lived_stream(st->vpath);
+
+    while (ctx->running && st->active) {
+        int fd = abfs_connect_controlbus(ctx->control_sock, 1000);
+        if (fd >= 0) {
+            char req[512], esc[512], full[PATH_MAX];
+            snprintf(full, sizeof(full), "/android%s", st->vpath);
+            json_escape_str(full, strlen(full), esc, sizeof(esc));
+            uint64_t id = __atomic_fetch_add(&ctx->rpc_id_seq, 1, __ATOMIC_RELAXED) + 1;
+            int n = snprintf(req, sizeof(req),
+                             "{\"id\":%llu,\"op\":\"OPEN_STREAM\",\"path\":\"%s\",\"data\":\"\",\"b64\":false}\n",
+                             (unsigned long long)id, esc);
+            if (write(fd, req, (size_t)n) > 0) {
+                uint8_t buf[4096];
+                while (ctx->running && st->active) {
+                    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+                    int pr = poll(&pfd, 1, 250);
+                    if (pr < 0) { if (errno == EINTR) continue; break; }
+                    if (pr == 0) continue;
+                    ssize_t r = read(fd, buf, sizeof(buf));
+                    if (r <= 0) break;
+                    uint64_t kh = 0;
+                    abfs_ring64_write(&st->rb, buf, (size_t)r, &kh);
+                    if (kh != 0) abfs_notify_poll_wakeup(ctx, kh);
+                }
             }
+            close(fd);
+            if (!long_lived) break;
         }
-        close(fd);
+        if (!ctx->running || !st->active) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000000L };
+        nanosleep(&ts, NULL);
     }
 
+    pthread_mutex_lock(&ctx->stream_mu);
     pthread_mutex_lock(&st->rb.mu);
     st->rb.eof = 1;
     uint64_t kh = st->rb.poll_armed ? st->rb.poll_kh : 0;
     st->rb.poll_armed = 0;
     pthread_mutex_unlock(&st->rb.mu);
+    st->pump_exited = 1;
+    pthread_mutex_unlock(&ctx->stream_mu);
     if (kh != 0) abfs_notify_poll_wakeup(ctx, kh);
     return NULL;
 }
 
+static void abfs_reap_streams_locked(abfs_ctx_t *ctx) {
+    abfs_stream_state_t **pp = &ctx->streams;
+    while (*pp) {
+        abfs_stream_state_t *cur = *pp;
+        if (cur->refcnt <= 0 && !cur->active && (!cur->pump_started || cur->pump_exited)) {
+            *pp = cur->next;
+            abfs_ring64_destroy(&cur->rb);
+            free(cur);
+        } else {
+            pp = &cur->next;
+        }
+    }
+}
+
 static abfs_stream_state_t *abfs_acquire_stream(abfs_ctx_t *ctx, const char *vpath) {
     pthread_mutex_lock(&ctx->stream_mu);
+    abfs_reap_streams_locked(ctx);
     abfs_stream_state_t *s = ctx->streams;
     while (s) {
         if (strcmp(s->vpath, vpath) == 0 && s->active) {
@@ -1226,7 +1365,11 @@ static abfs_stream_state_t *abfs_acquire_stream(abfs_ctx_t *ctx, const char *vpa
 static void abfs_release_stream(abfs_ctx_t *ctx, abfs_stream_state_t *s) {
     if (!s) return;
     pthread_mutex_lock(&ctx->stream_mu);
-    if (--s->refcnt <= 0) s->active = 0;
+    if (--s->refcnt <= 0) {
+        s->refcnt = 0;
+        s->active = 0;
+    }
+    abfs_reap_streams_locked(ctx);
     pthread_mutex_unlock(&ctx->stream_mu);
 }
 
@@ -1411,6 +1554,54 @@ static void handle_fuse_lookup(abfs_ctx_t *ctx, int reply_fd, const struct fuse_
     fuse_reply_buf(reply_fd, hdr->unique, &eo, sizeof(eo));
 }
 
+static void abfs_readdir_collect_json(abfs_ctx_t *ctx, const char *rpc_vpath,
+                                      const char *obj_key, char **names, int *ncnt, int max_cnt) {
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (abfs_rpc_call(ctx, "READ", rpc_vpath, NULL, 0, 0, &data, &len) != 0 || !data) {
+        free(data);
+        return;
+    }
+    const char *p = abfs_json_skip_ws((const char *)data);
+    if (*p == '[') {
+        p++;
+        while (*p && *ncnt < max_cnt) {
+            p = abfs_json_skip_ws(p);
+            if (*p == ']') break;
+            if (*p == ',') { p++; continue; }
+            const char *ve = abfs_json_skip_val(p);
+            if (!obj_key && *p == '"' && ve > p + 1) {
+                size_t slen = (size_t)(ve - p - 2);
+                if (slen > 0 && slen < 192) {
+                    char seg[192];
+                    memcpy(seg, p + 1, slen);
+                    seg[slen] = '\0';
+                    if (valid_segment(seg, slen)) {
+                        names[(*ncnt)++] = strdup(seg);
+                    }
+                }
+            } else if (obj_key && *p == '{' && ve > p) {
+                char *obj = malloc((size_t)(ve - p) + 1);
+                if (obj) {
+                    memcpy(obj, p, (size_t)(ve - p));
+                    obj[ve - p] = '\0';
+                    char *val = NULL;
+                    if (json_parse_string_alloc(obj, obj_key, &val) > 0 && val) {
+                        if (valid_segment(val, strlen(val))) {
+                            names[(*ncnt)++] = val;
+                            val = NULL;
+                        }
+                    }
+                    free(val);
+                    free(obj);
+                }
+            }
+            p = ve;
+        }
+    }
+    free(data);
+}
+
 static void handle_fuse_readdir(abfs_ctx_t *ctx, int reply_fd, const struct fuse_in_header *hdr,
                                 const struct fuse_read_in *ri, int is_plus) {
     abfs_inode_t dir;
@@ -1440,6 +1631,18 @@ static void handle_fuse_readdir(abfs_ctx_t *ctx, int reply_fd, const struct fuse
             }
             closedir(d);
         }
+    } else if (strcmp(dir.vpath, "/settings/security/ca_certs") == 0) {
+        abfs_readdir_collect_json(ctx, "/settings/security/ca_certs", NULL, names, &ncnt, 256);
+    } else if (strcmp(dir.vpath, "/native/jobs") == 0) {
+        abfs_readdir_collect_json(ctx, "/native/jobs", NULL, names, &ncnt, 256);
+    } else if (strcmp(dir.vpath, "/apk/packages") == 0) {
+        abfs_readdir_collect_json(ctx, "/apk/list.json", "pkg", names, &ncnt, 256);
+    } else if (strcmp(dir.vpath, "/bluetooth/devices") == 0) {
+        abfs_readdir_collect_json(ctx, "/bluetooth/devices", NULL, names, &ncnt, 256);
+    } else if (strcmp(dir.vpath, "/ui/notifications/items") == 0) {
+        abfs_readdir_collect_json(ctx, "/ui/notifications/list.json", "id", names, &ncnt, 256);
+    } else if (strcmp(dir.vpath, "/hw/usb/devices") == 0) {
+        abfs_readdir_collect_json(ctx, "/hw/usb/list.json", "bus_dev", names, &ncnt, 256);
     } else if (strcmp(dir.vpath, "/telephony/sims") == 0) {
         names[ncnt++] = strdup("1");
         names[ncnt++] = strdup("2");
@@ -1450,16 +1653,16 @@ static void handle_fuse_readdir(abfs_ctx_t *ctx, int reply_fd, const struct fuse
         if (strcmp(dir.vpath + strlen(dir.vpath) - 3, "/io") == 0) {
             names[ncnt++] = strdup("stdin"); names[ncnt++] = strdup("stdout"); names[ncnt++] = strdup("stderr");
         } else if (strchr(dir.vpath + 13, '/') == NULL) {
-            const char *j_files[] = { "state", "host_pid", "cores", "stats.json", "stop", "kill", "io" };
-            for (size_t i = 0; i < 7 && ncnt < 256; i++) names[ncnt++] = strdup(j_files[i]);
+            const char *j_files[] = { "state", "host_pid", "cores", "winch", "stats.json", "stop", "kill", "io" };
+            for (size_t i = 0; i < 8 && ncnt < 256; i++) names[ncnt++] = strdup(j_files[i]);
         }
     } else if (strncmp(dir.vpath, "/apk/packages/", 14) == 0) {
         if (strcmp(dir.vpath + strlen(dir.vpath) - 3, "/io") == 0) {
             names[ncnt++] = strdup("stdin"); names[ncnt++] = strdup("stdout"); names[ncnt++] = strdup("stderr");
         } else if (strchr(dir.vpath + 14, '/') == NULL) {
-            const char *p_files[] = { "info.json", "icon.png", "state", "tier", "start",
+            const char *p_files[] = { "info.json", "icon.png", "fb", "state", "tier", "start",
                                       "resize", "stop", "freeze", "uninstall", "io" };
-            for (size_t i = 0; i < 10 && ncnt < 256; i++) names[ncnt++] = strdup(p_files[i]);
+            for (size_t i = 0; i < 11 && ncnt < 256; i++) names[ncnt++] = strdup(p_files[i]);
         }
     } else if (strncmp(dir.vpath, "/bluetooth/devices/", 19) == 0 && strchr(dir.vpath + 19, '/') == NULL) {
         const char *b_files[] = { "info.json", "connect", "disconnect", "unpair" };
@@ -1549,7 +1752,8 @@ static void handle_fuse_open(abfs_ctx_t *ctx, int reply_fd, const struct fuse_in
     oo.fh = fh->fh;
 
     if (ino.meta.kind == ABFS_KIND_PASSTHROUGH_FILE) {
-        int bfd = open(ino.meta.hostfs_path, (int)(oi->flags & (O_ACCMODE | O_APPEND | O_TRUNC)));
+        int bfd = open(ino.meta.hostfs_path,
+                       (int)(oi->flags & (O_ACCMODE | O_APPEND | O_TRUNC)) | O_CLOEXEC);
         if (bfd < 0) {
             int e = -errno;
             abfs_free_fh(ctx, fh->fh);
@@ -1827,17 +2031,20 @@ static void abfs_dispatch_request(abfs_ctx_t *ctx, int reply_fd, const uint8_t *
         const struct fuse_create_in *ci = (const struct fuse_create_in *)body;
         const char *name = (const char *)(body + sizeof(*ci));
         abfs_inode_t parent;
-        if (abfs_find_inode(ctx, hdr->nodeid, &parent) != 0) {
+        if (abfs_find_inode(ctx, hdr->nodeid, &parent) != 0 ||
+            !valid_segment(name, strlen(name))) {
             fuse_reply_err(reply_fd, hdr->unique, -ENOENT);
             break;
         }
         char child[PATH_MAX];
-        snprintf(child, sizeof(child), "%s/%s", parent.vpath, name);
+        if (strcmp(parent.vpath, "/") == 0) snprintf(child, sizeof(child), "/%s", name);
+        else snprintf(child, sizeof(child), "%s/%s", parent.vpath, name);
         int bfd = -1;
         if (parent.meta.kind == ABFS_KIND_PASSTHROUGH_DIR) {
             char hpath[PATH_MAX];
             snprintf(hpath, sizeof(hpath), "%s/%s", parent.meta.hostfs_path, name);
-            bfd = open(hpath, O_CREAT | O_RDWR | O_CLOEXEC, ci->mode & 0777);
+            int ofl = O_CREAT | (int)(ci->flags & (O_ACCMODE | O_EXCL | O_TRUNC | O_APPEND)) | O_CLOEXEC;
+            bfd = open(hpath, ofl, ci->mode & 0777);
             if (bfd < 0) { fuse_reply_err(reply_fd, hdr->unique, -errno); break; }
         }
         abfs_vnode_meta_t cm;
@@ -1907,6 +2114,12 @@ static void abfs_dispatch_request(abfs_ctx_t *ctx, int reply_fd, const uint8_t *
         break;
     case FUSE_RELEASE: {
         const struct fuse_release_in *ri = (const struct fuse_release_in *)body;
+        abfs_fh_t *fh = abfs_get_fh(ctx, ri->fh);
+        if (fh && strncmp(fh->vpath, "/native/jobs/", 13) == 0 &&
+            strstr(fh->vpath, "/io/stdin") != NULL &&
+            (fh->open_flags & O_ACCMODE) != O_RDONLY) {
+            (void)abfs_rpc_call(ctx, "CLOSE", fh->vpath, NULL, 0, 0, NULL, NULL);
+        }
         abfs_free_fh(ctx, ri->fh);
         fuse_reply_err(reply_fd, hdr->unique, 0);
         break;
@@ -1919,7 +2132,8 @@ static void abfs_dispatch_request(abfs_ctx_t *ctx, int reply_fd, const uint8_t *
         const char *name = (const char *)(body + sizeof(*mi));
         abfs_inode_t parent;
         if (abfs_find_inode(ctx, hdr->nodeid, &parent) != 0 ||
-            parent.meta.kind != ABFS_KIND_PASSTHROUGH_DIR) {
+            parent.meta.kind != ABFS_KIND_PASSTHROUGH_DIR ||
+            !valid_segment(name, strlen(name))) {
             fuse_reply_err(reply_fd, hdr->unique, -EPERM);
             break;
         }
@@ -1929,7 +2143,8 @@ static void abfs_dispatch_request(abfs_ctx_t *ctx, int reply_fd, const uint8_t *
             fuse_reply_err(reply_fd, hdr->unique, -errno);
             break;
         }
-        snprintf(child, sizeof(child), "%s/%s", parent.vpath, name);
+        if (strcmp(parent.vpath, "/") == 0) snprintf(child, sizeof(child), "/%s", name);
+        else snprintf(child, sizeof(child), "%s/%s", parent.vpath, name);
         abfs_vnode_meta_t cm;
         (void)abfs_resolve_vpath(child, ctx->hostfs_root, &cm);
         uint64_t cnid = abfs_intern_inode(ctx, child, &cm);
@@ -1946,6 +2161,10 @@ static void abfs_dispatch_request(abfs_ctx_t *ctx, int reply_fd, const uint8_t *
         abfs_inode_t parent;
         if (abfs_find_inode(ctx, hdr->nodeid, &parent) != 0) {
             fuse_reply_err(reply_fd, hdr->unique, -ENOENT);
+            break;
+        }
+        if (!valid_segment(name, strlen(name))) {
+            fuse_reply_err(reply_fd, hdr->unique, -EINVAL);
             break;
         }
         if (parent.meta.kind == ABFS_KIND_PASSTHROUGH_DIR) {
@@ -2078,6 +2297,70 @@ static void *abfs_heartbeat_thread(void *arg) {
     return NULL;
 }
 
+static void abfs_send_initd_dgram(const char *cmd) {
+    if (!cmd || !cmd[0]) return;
+    const char *initd_sock = getenv("SUBSTRATE_INITD_SOCK");
+    if (!initd_sock || !initd_sock[0]) initd_sock = "/run/substrate-initd.sock";
+    int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (s < 0) return;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", initd_sock);
+    (void)sendto(s, cmd, strlen(cmd), MSG_DONTWAIT, (struct sockaddr *)&addr, sizeof(addr));
+    close(s);
+}
+
+static void *abfs_initd_forward_thread(void *arg) {
+    abfs_ctx_t *ctx = (abfs_ctx_t *)arg;
+    while (ctx->running) {
+        int fd = abfs_connect_controlbus(ctx->control_sock, 1000);
+        if (fd >= 0) {
+            uint64_t id = __atomic_fetch_add(&ctx->rpc_id_seq, 1, __ATOMIC_RELAXED) + 1;
+            char req[256];
+            int n = snprintf(req, sizeof(req),
+                             "{\"id\":%llu,\"op\":\"OPEN_STREAM\",\"path\":\"/android/system/events\",\"data\":\"\",\"b64\":false}\n",
+                             (unsigned long long)id);
+            if (write(fd, req, (size_t)n) > 0) {
+                char lbuf[4096];
+                size_t lpos = 0;
+                while (ctx->running) {
+                    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+                    int pr = poll(&pfd, 1, 250);
+                    if (pr < 0) { if (errno == EINTR) continue; break; }
+                    if (pr == 0) continue;
+                    ssize_t r = read(fd, lbuf + lpos, sizeof(lbuf) - 1 - lpos);
+                    if (r <= 0) break;
+                    lpos += (size_t)r;
+                    lbuf[lpos] = '\0';
+                    char *start = lbuf;
+                    char *nl;
+                    while ((nl = strchr(start, '\n')) != NULL) {
+                        *nl = '\0';
+                        char *ev = NULL;
+                        if (json_parse_string_alloc(start, "event", &ev) > 0 && ev &&
+                            strcmp(ev, "INITD_CMD") == 0) {
+                            char *cmd = NULL;
+                            if (json_parse_string_alloc(start, "cmd", &cmd) > 0 && cmd) {
+                                abfs_send_initd_dgram(cmd);
+                            }
+                            free(cmd);
+                        }
+                        free(ev);
+                        start = nl + 1;
+                    }
+                    size_t rem = strlen(start);
+                    if (rem > 0 && start != lbuf) memmove(lbuf, start, rem);
+                    lpos = (rem < sizeof(lbuf) - 1) ? rem : 0;
+                }
+            }
+            close(fd);
+        }
+        if (!ctx->running) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000000L };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
 static void *abfs_worker_loop(void *arg) {
     abfs_ctx_t *ctx = (abfs_ctx_t *)arg;
     int fd = ctx->fuse_fd;
@@ -2162,6 +2445,7 @@ int main(int argc, char **argv) {
     ctx.fuse_fd = ffd;
     write_heartbeat_tick(&ctx);
     pthread_create(&ctx.hb_th, NULL, abfs_heartbeat_thread, &ctx);
+    pthread_create(&ctx.initd_fwd_th, NULL, abfs_initd_forward_thread, &ctx);
 
     pthread_t workers[ABFS_MAX_WORKERS];
     for (int i = 0; i < ABFS_MAX_WORKERS - 1; i++)
@@ -2172,6 +2456,7 @@ int main(int argc, char **argv) {
     ctx.running = 0;
     for (int i = 0; i < ABFS_MAX_WORKERS - 1; i++) pthread_join(workers[i], NULL);
     pthread_join(ctx.hb_th, NULL);
+    pthread_join(ctx.initd_fwd_th, NULL);
     umount2(ctx.mountpoint, MNT_DETACH);
     close(ffd);
     return 0;

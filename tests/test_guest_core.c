@@ -312,6 +312,15 @@ static void *mock_cb_server_thread(void *arg) {
             if (strstr(buf, "\"/android/apk/packages/org.videolan.vlc/icon.png\"") != NULL) {
                 const char *resp = "{\"id\":1,\"rc\":0,\"data\":\"iVBORw0=\",\"b64\":true}\n";
                 (void)write(cfd, resp, strlen(resp));
+            } else if (strstr(buf, "\"/android/settings/security/ca_certs\"") != NULL) {
+                const char *resp = "{\"id\":1,\"rc\":0,\"data\":\"[\\\"corp.crt\\\",\\\"dev.pem\\\"]\",\"b64\":false}\n";
+                (void)write(cfd, resp, strlen(resp));
+            } else if (strstr(buf, "\"/android/apk/list.json\"") != NULL) {
+                const char *resp = "{\"id\":1,\"rc\":0,\"data\":\"[{\\\"pkg\\\":\\\"org.videolan.vlc\\\"}]\",\"b64\":false}\n";
+                (void)write(cfd, resp, strlen(resp));
+            } else if (strstr(buf, "\"/android/ui/clipboard/text\"") != NULL) {
+                const char *resp = "{\"id\":1,\"data\":\"\\u003cOK\\u003e \\\"rc\\\":-99,\\\"b64\\\":true\",\"b64\":false,\"rc\":0}\n";
+                (void)write(cfd, resp, strlen(resp));
             } else {
                 const char *resp = "{\"id\":1,\"rc\":0,\"data\":\"{\\\"api_level\\\":37}\",\"b64\":false}\n";
                 (void)write(cfd, resp, strlen(resp));
@@ -341,6 +350,17 @@ static void test_controlbus_250ms_rpc_and_deadline(void) {
     abfs_ctx_init(&ctx, "/android");
     snprintf(ctx.control_sock, sizeof(ctx.control_sock), "%s", sock_path);
 
+    /* 0. Per-path deadlines & /fb node resolution */
+    ASSERT_EQ_INT(abfs_deadline_for_vpath(&ctx, "/system/info.json"), 250);
+    ASSERT_EQ_INT(abfs_deadline_for_vpath(&ctx, "/security/luks_seal"), 5000);
+    ASSERT_EQ_INT(abfs_deadline_for_vpath(&ctx, "/native/start"), 5000);
+    ASSERT_EQ_INT(abfs_deadline_for_vpath(&ctx, "/telephony/sims/1/ussd"), 5000);
+    ASSERT_EQ_INT(abfs_deadline_for_vpath(&ctx, "/apk/packages/org.videolan.vlc/start"), 5000);
+    abfs_vnode_meta_t fb_meta;
+    ASSERT_EQ_INT(abfs_resolve_vpath("/apk/packages/org.videolan.vlc/fb", ctx.hostfs_root, &fb_meta), 0);
+    ASSERT_EQ_INT(fb_meta.kind, ABFS_KIND_FILE_RO);
+    ASSERT_EQ_INT(fb_meta.is_binary, 1);
+
     /* 1. JSON READ RPC */
     uint8_t *out = NULL;
     size_t olen = 0;
@@ -350,6 +370,29 @@ static void test_controlbus_250ms_rpc_and_deadline(void) {
     ASSERT_TRUE(strstr(cfg.last_req, "\"op\":\"READ\"") != NULL);
     ASSERT_TRUE(strstr(cfg.last_req, "\"path\":\"/android/system/info.json\"") != NULL);
     free(out);
+
+    /* 1b. Nested "rc"/"b64" immunity + \uXXXX decoding */
+    rc = abfs_rpc_call(&ctx, "READ", "/ui/clipboard/text", NULL, 0, 0, &out, &olen);
+    ASSERT_EQ_INT(rc, 0);
+    ASSERT_EQ_STR((char *)out, "<OK> \"rc\":-99,\"b64\":true");
+    free(out);
+
+    /* 1c. Dynamic readdir for ABFS_KIND_DYN_DIR */
+    {
+        char *dnames[16] = {0};
+        int dcnt = 0;
+        abfs_readdir_collect_json(&ctx, "/settings/security/ca_certs", NULL, dnames, &dcnt, 16);
+        ASSERT_EQ_INT(dcnt, 2);
+        ASSERT_EQ_STR(dnames[0], "corp.crt");
+        ASSERT_EQ_STR(dnames[1], "dev.pem");
+        free(dnames[0]); free(dnames[1]);
+
+        dcnt = 0;
+        abfs_readdir_collect_json(&ctx, "/apk/list.json", "pkg", dnames, &dcnt, 16);
+        ASSERT_EQ_INT(dcnt, 1);
+        ASSERT_EQ_STR(dnames[0], "org.videolan.vlc");
+        free(dnames[0]);
+    }
 
     /* 2. Binary b64 READ RPC */
     rc = abfs_rpc_call(&ctx, "READ", "/apk/packages/org.videolan.vlc/icon.png", NULL, 0, 1, &out, &olen);
@@ -417,6 +460,26 @@ static void test_controlbus_250ms_rpc_and_deadline(void) {
         struct fuse_out_header eof_hdr;
         ASSERT_EQ_INT(read(sv[1], &eof_hdr, sizeof(eof_hdr)), sizeof(eof_hdr));
         ASSERT_EQ_INT(eof_hdr.len, sizeof(eof_hdr));
+
+        /* 2c. FUSE_RELEASE on /native/jobs/1234/io/stdin (O_WRONLY) sends CLOSE RPC */
+        abfs_vnode_meta_t nmeta;
+        ASSERT_EQ_INT(abfs_resolve_vpath("/native/jobs/1234/io/stdin", ctx.hostfs_root, &nmeta), 0);
+        uint64_t nnid = abfs_intern_inode(&ctx, "/native/jobs/1234/io/stdin", &nmeta);
+        op_req.h.unique = 205; op_req.h.nodeid = nnid; op_req.o.flags = O_WRONLY;
+        abfs_dispatch_request(&ctx, sv[0], (const uint8_t *)&op_req, sizeof(op_req));
+        ASSERT_EQ_INT(read(sv[1], &op_resp, sizeof(op_resp)), sizeof(op_resp));
+        ASSERT_EQ_INT(op_resp.h.error, 0);
+
+        struct { struct fuse_in_header h; struct fuse_release_in r; } rel_req;
+        memset(&rel_req, 0, sizeof(rel_req));
+        rel_req.h.len = sizeof(rel_req); rel_req.h.opcode = FUSE_RELEASE;
+        rel_req.h.unique = 206; rel_req.h.nodeid = nnid; rel_req.r.fh = op_resp.o.fh;
+        abfs_dispatch_request(&ctx, sv[0], (const uint8_t *)&rel_req, sizeof(rel_req));
+        struct fuse_out_header rel_hdr;
+        ASSERT_EQ_INT(read(sv[1], &rel_hdr, sizeof(rel_hdr)), sizeof(rel_hdr));
+        ASSERT_EQ_INT(rel_hdr.error, 0);
+        ASSERT_TRUE(strstr(cfg.last_req, "\"op\":\"CLOSE\"") != NULL);
+        ASSERT_TRUE(strstr(cfg.last_req, "/android/native/jobs/1234/io/stdin") != NULL);
 
         close(sv[0]);
         close(sv[1]);
@@ -527,6 +590,25 @@ static void test_spa_audio_sink_and_spsc(void) {
     ASSERT_TRUE(f_out[0] > 16300 && f_out[1] < -16300);
     ASSERT_EQ_INT(f_out[2], 32767);
     ASSERT_EQ_INT(f_out[3], -32767);
+
+    /* S16_LE volume=0.5 & mute checks through impl_node_process */
+    impl->volume = 0.5f;
+    impl->mute = false;
+    int16_t gain_in[256 * 2];
+    for (int i = 0; i < 256 * 2; i++) gain_in[i] = 2000;
+    sdata.data = gain_in;
+    io.status = SPA_STATUS_HAVE_DATA;
+    ASSERT_EQ_INT(spa_node_process(node), SPA_STATUS_NEED_DATA);
+    ASSERT_EQ_INT(substrate_aaudio_ring_read_s16(impl->shm, out_pcm, 256), 256);
+    ASSERT_EQ_INT(out_pcm[0], 1000);
+    ASSERT_EQ_INT(out_pcm[511], 1000);
+
+    impl->mute = true;
+    io.status = SPA_STATUS_HAVE_DATA;
+    ASSERT_EQ_INT(spa_node_process(node), SPA_STATUS_NEED_DATA);
+    ASSERT_EQ_INT(substrate_aaudio_ring_read_s16(impl->shm, out_pcm, 256), 256);
+    ASSERT_EQ_INT(out_pcm[0], 0);
+    ASSERT_EQ_INT(out_pcm[511], 0);
 
     spa_handle_clear(hdl);
     free(hdl);
@@ -678,11 +760,60 @@ static void test_blake3_vectors_and_initd(void) {
     flock(lfd, LOCK_UN);
     close(lfd);
 
-    /* Now unlocked -> A/B sysdelta succeeds and swaps current symlink -> sysdelta.a, then sysdelta.b */
+    /* Unlocked SCREEN_OFF freezes batch.slice & unfocused scopes, SCREEN_ON unfreezes, FOCUS unfreezes frozen scope */
+    ASSERT_EQ_INT(substrate_ensure_app_scope(&st, "app-bg-4.scope", 0, 0), 0);
+    snprintf(p, sizeof(p), "%s/app-bg-4.scope/cgroup.freeze", st.cg_apps);
+    initd_write_str(p, "1");
+    ASSERT_EQ_INT(substrate_process_control_cmd(&st, "SCREEN_OFF", reply, sizeof(reply)), 0);
+    snprintf(p, sizeof(p), "%s/cgroup.freeze", st.cg_batch);
+    ASSERT_EQ_INT(initd_read_ll(p), 1);
+    snprintf(p, sizeof(p), "%s/app-bg-4.scope/cgroup.freeze", st.cg_apps);
+    ASSERT_EQ_INT(initd_read_ll(p), 1);
+    ASSERT_EQ_INT(substrate_process_control_cmd(&st, "FOCUS app-bg-4.scope", reply, sizeof(reply)), 0);
+    ASSERT_EQ_INT(initd_read_ll(p), 0);
+    ASSERT_EQ_INT(substrate_process_control_cmd(&st, "SCREEN_ON", reply, sizeof(reply)), 0);
+    snprintf(p, sizeof(p), "%s/cgroup.freeze", st.cg_batch);
+    ASSERT_EQ_INT(initd_read_ll(p), 0);
+
+    /* Now unlocked -> A/B sysdelta succeeds, preserves prior slot files across A/B swaps, and honors whiteouts */
     ASSERT_EQ_INT(substrate_run_sysdelta_sync(&st), 0);
     ASSERT_EQ_STR(st.last_sync_slot, "a");
+    char check_a[PATH_MAX];
+    snprintf(check_a, sizeof(check_a), "%s/sysdelta.a/etc/test.conf", st.persist_root);
+    ASSERT_EQ_INT(access(check_a, F_OK), 0);
+
+    /* Remove session_upper/etc/test.conf and add a second file in session_upper -> slot b MUST keep test.conf! */
+    snprintf(p, sizeof(p), "%s/session_upper/etc/test.conf", st.rw_root);
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/session_upper/etc/second.conf", st.rw_root);
+    initd_write_str(p, "second=1\n");
     ASSERT_EQ_INT(substrate_run_sysdelta_sync(&st), 0);
     ASSERT_EQ_STR(st.last_sync_slot, "b");
+    char check_b1[PATH_MAX], check_b2[PATH_MAX];
+    snprintf(check_b1, sizeof(check_b1), "%s/sysdelta.b/etc/test.conf", st.persist_root);
+    snprintf(check_b2, sizeof(check_b2), "%s/sysdelta.b/etc/second.conf", st.persist_root);
+    ASSERT_EQ_INT(access(check_b1, F_OK), 0);
+    ASSERT_EQ_INT(access(check_b2, F_OK), 0);
+
+    /* Settings sync creates /etc/hosts and /etc/environment when hostname/proxy exist */
+    {
+        char sand[PATH_MAX], shost[PATH_MAX], spx[PATH_MAX];
+        snprintf(sand, sizeof(sand), "%s/settings/network", st.android_root);
+        initd_mkdir_p(sand, 0755);
+        snprintf(shost, sizeof(shost), "%s/settings/hostname", st.android_root);
+        initd_write_str(shost, "debian-pixel\n");
+        snprintf(spx, sizeof(spx), "%s/settings/network/proxy.json", st.android_root);
+        initd_write_str(spx, "{\"mode\":\"manual\",\"host\":\"127.0.0.1\",\"port\":8080}");
+        substrate_sync_settings_once(&st);
+        char eh[PATH_MAX], ee[PATH_MAX], fbuf[512];
+        snprintf(eh, sizeof(eh), "%s/hosts", st.etc_dir);
+        ASSERT_TRUE(initd_read_file(eh, fbuf, sizeof(fbuf)) > 0);
+        ASSERT_TRUE(strstr(fbuf, "debian-pixel") != NULL);
+        snprintf(ee, sizeof(ee), "%s/environment", st.etc_dir);
+        ASSERT_TRUE(initd_read_file(ee, fbuf, sizeof(fbuf)) > 0);
+        ASSERT_TRUE(strstr(fbuf, "http_proxy=http://127.0.0.1:8080") != NULL);
+    }
+
     ASSERT_EQ_INT(substrate_process_control_cmd(&st, "PIVOT_SESSION", reply, sizeof(reply)), 0);
     ASSERT_EQ_STR(reply, "OK\n");
 
@@ -824,6 +955,10 @@ static void test_libguest_vfs_rules(void) {
                   GV_SYS_SETRESUID_NOOP);
     ASSERT_EQ_INT(gv_classify_syscall(SYS_setresuid, 10050, 10050, 10050, 10050),
                   GV_SYS_PASSTHROUGH);
+    ASSERT_EQ_INT(gv_classify_syscall(SYS_setuid, 0, 0, 0, 10050),
+                  GV_SYS_SETRESUID_BLOCKED);
+    ASSERT_EQ_INT(gv_classify_syscall(SYS_setreuid, (long)(uid_t)-1, 0, 0, 10050),
+                  GV_SYS_SETRESUID_BLOCKED);
 
     /* openat2 open_how translation */
     gv_open_how_t how = { .flags = O_RDONLY, .mode = 0, .resolve = RESOLVE_NO_SYMLINKS };

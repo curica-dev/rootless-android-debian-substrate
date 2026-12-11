@@ -89,6 +89,9 @@ struct substrate_seccomp_notif_addfd {
 #define SUB_AUDIT_ARCH         AUDIT_ARCH_AARCH64
 #define SUB_NR_openat          56L
 #define SUB_NR_faccessat       48L
+#define SUB_NR_readlinkat      78L
+#define SUB_NR_newfstatat      79L
+#define SUB_NR_statx           291L
 #define SUB_NR_faccessat2      439L
 #define SUB_NR_openat2         437L
 #define SUB_NR_rseq            293L
@@ -98,7 +101,10 @@ struct substrate_seccomp_notif_addfd {
 #else
 #define SUB_AUDIT_ARCH         AUDIT_ARCH_X86_64
 #define SUB_NR_openat          257L
+#define SUB_NR_newfstatat      262L
+#define SUB_NR_readlinkat      267L
 #define SUB_NR_faccessat       269L
+#define SUB_NR_statx           332L
 #define SUB_NR_faccessat2      439L
 #define SUB_NR_openat2         437L
 #define SUB_NR_rseq            334L
@@ -358,7 +364,8 @@ static void seccomp_trap_sigsys(int sig, siginfo_t *info, void *ucontext) {
         uc->uc_mcontext.regs[0] = (res < 0) ? (uint64_t)(-(long)errno) : (uint64_t)res;
         return;
     }
-    if (nr == SUB_NR_openat || nr == SUB_NR_faccessat) {
+    if (nr == SUB_NR_openat || nr == SUB_NR_faccessat ||
+        nr == SUB_NR_newfstatat || nr == SUB_NR_readlinkat) {
         char rw[512];
         const char *orig = (const char *)(uintptr_t)uc->uc_mcontext.regs[1];
         if (orig && substrate_rewrite_guest_path(g_trap_sysroot, orig, rw, sizeof(rw)) >= 0) {
@@ -369,14 +376,85 @@ static void seccomp_trap_sigsys(int sig, siginfo_t *info, void *ucontext) {
         uc->uc_mcontext.regs[0] = (res < 0) ? (uint64_t)(-(long)errno) : (uint64_t)res;
         return;
     }
+    if (nr == SUB_NR_statx) {
+        char rw[512];
+        const char *orig = (const char *)(uintptr_t)uc->uc_mcontext.regs[1];
+        if (orig && substrate_rewrite_guest_path(g_trap_sysroot, orig, rw, sizeof(rw)) >= 0) {
+            orig = rw;
+        }
+        long res = syscall(nr, (long)uc->uc_mcontext.regs[0], orig,
+                           (long)uc->uc_mcontext.regs[2], (long)uc->uc_mcontext.regs[3],
+                           (long)uc->uc_mcontext.regs[4]);
+        uc->uc_mcontext.regs[0] = (res < 0) ? (uint64_t)(-(long)errno) : (uint64_t)res;
+        return;
+    }
     uc->uc_mcontext.regs[0] = (uint64_t)(-(long)ENOSYS);
 #elif defined(__x86_64__)
     ucontext_t *uc = (ucontext_t *)ucontext;
     long nr = (long)uc->uc_mcontext.gregs[REG_RAX];
     long translated = nr;
     int err = 0;
-    if (substrate_translate_blocked_syscall(nr, &translated, &err) == 1) {
+    int kind = substrate_translate_blocked_syscall(nr, &translated, &err);
+    if (kind == 1) {
         uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(-(long)err);
+        return;
+    }
+    if (kind == 2 && translated == SUB_NR_faccessat) {
+        char rw[512];
+        const char *orig = (const char *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSI];
+        if (orig && substrate_rewrite_guest_path(g_trap_sysroot, orig, rw, sizeof(rw)) >= 0) {
+            orig = rw;
+        }
+        long res = syscall(SUB_NR_faccessat,
+                           (long)uc->uc_mcontext.gregs[REG_RDI],
+                           orig,
+                           (long)uc->uc_mcontext.gregs[REG_RDX],
+                           (long)uc->uc_mcontext.gregs[REG_R10]);
+        uc->uc_mcontext.gregs[REG_RAX] = (res < 0) ? (greg_t)(-(long)errno) : (greg_t)res;
+        return;
+    }
+    if (kind == 2 && translated == SUB_NR_openat) {
+        const substrate_open_how_t *how =
+            (const substrate_open_how_t *)(uintptr_t)uc->uc_mcontext.gregs[REG_RDX];
+        size_t how_sz = (size_t)uc->uc_mcontext.gregs[REG_R10];
+        if (!how || how_sz < sizeof(substrate_open_how_t)) {
+            uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(-(long)EINVAL);
+            return;
+        }
+        char rw[512];
+        const char *orig = (const char *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSI];
+        if (orig && substrate_rewrite_guest_path(g_trap_sysroot, orig, rw, sizeof(rw)) >= 0) {
+            orig = rw;
+        }
+        long res = syscall(SUB_NR_openat, (long)uc->uc_mcontext.gregs[REG_RDI],
+                           orig, (int)how->flags, (mode_t)how->mode);
+        uc->uc_mcontext.gregs[REG_RAX] = (res < 0) ? (greg_t)(-(long)errno) : (greg_t)res;
+        return;
+    }
+    if (nr == SUB_NR_openat || nr == SUB_NR_faccessat ||
+        nr == SUB_NR_newfstatat || nr == SUB_NR_readlinkat) {
+        char rw[512];
+        const char *orig = (const char *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSI];
+        if (orig && substrate_rewrite_guest_path(g_trap_sysroot, orig, rw, sizeof(rw)) >= 0) {
+            orig = rw;
+        }
+        long res = syscall(nr, (long)uc->uc_mcontext.gregs[REG_RDI], orig,
+                           (long)uc->uc_mcontext.gregs[REG_RDX],
+                           (long)uc->uc_mcontext.gregs[REG_R10]);
+        uc->uc_mcontext.gregs[REG_RAX] = (res < 0) ? (greg_t)(-(long)errno) : (greg_t)res;
+        return;
+    }
+    if (nr == SUB_NR_statx) {
+        char rw[512];
+        const char *orig = (const char *)(uintptr_t)uc->uc_mcontext.gregs[REG_RSI];
+        if (orig && substrate_rewrite_guest_path(g_trap_sysroot, orig, rw, sizeof(rw)) >= 0) {
+            orig = rw;
+        }
+        long res = syscall(nr, (long)uc->uc_mcontext.gregs[REG_RDI], orig,
+                           (long)uc->uc_mcontext.gregs[REG_RDX],
+                           (long)uc->uc_mcontext.gregs[REG_R10],
+                           (long)uc->uc_mcontext.gregs[REG_R8]);
+        uc->uc_mcontext.gregs[REG_RAX] = (res < 0) ? (greg_t)(-(long)errno) : (greg_t)res;
         return;
     }
     uc->uc_mcontext.gregs[REG_RAX] = (greg_t)(-(long)ENOSYS);
@@ -433,6 +511,40 @@ static int read_child_mem(pid_t pid, uint64_t remote_addr, void *buf, size_t len
     }
     close(fd);
     return 0;
+}
+
+static int write_child_mem(pid_t pid, uint64_t remote_addr, const void *buf, size_t len) {
+    if (pid <= 0 || remote_addr == 0ULL || !buf || len == 0U) return -EINVAL;
+    char mem_path[64];
+    snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", (int)pid);
+    int fd = open(mem_path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    size_t off = 0U;
+    const uint8_t *src = (const uint8_t *)buf;
+    while (off < len) {
+        ssize_t n = pwrite(fd, src + off, len - off, (off_t)(remote_addr + off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int err = -errno;
+            close(fd);
+            return err;
+        }
+        if (n == 0) {
+            close(fd);
+            return -EFAULT;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+static int open_child_dirfd(pid_t pid, int dirfd) {
+    if (dirfd == AT_FDCWD || dirfd < 0) return AT_FDCWD;
+    char fdp[64];
+    snprintf(fdp, sizeof(fdp), "/proc/%d/fd/%d", (int)pid, dirfd);
+    int fd = open(fdp, O_PATH | O_CLOEXEC);
+    return fd;
 }
 
 static int read_child_cstring(pid_t pid, uint64_t remote_addr, char *buf, size_t cap) {
@@ -526,11 +638,17 @@ static void *unotif_supervisor_thread(void *arg) {
                 }
 
                 const char *open_path = (rw_rc > 0) ? hpath : gpath;
+                int dfd = AT_FDCWD;
+                int close_dfd = 0;
                 if (open_path[0] != '/' && (int)req.data.args[0] != AT_FDCWD) {
-                    /* Relative path against child dirfd cannot be opened directly in supervisor */
+                    dfd = open_child_dirfd((pid_t)req.pid, (int)req.data.args[0]);
+                    if (dfd >= 0) close_dfd = 1;
+                }
+                if (open_path[0] != '/' && dfd < 0 && dfd != AT_FDCWD) {
                     resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
                 } else {
-                    int target_fd = open(open_path, flags | O_CLOEXEC, mode);
+                    int target_fd = openat(dfd, open_path, flags | O_CLOEXEC, mode);
+                    if (close_dfd) close(dfd);
                     if (target_fd < 0) {
                         resp.error = -errno;
                     } else {
@@ -560,14 +678,112 @@ static void *unotif_supervisor_thread(void *arg) {
         if (nr == SUB_NR_faccessat2 || nr == SUB_NR_faccessat) {
             char gpath[512], hpath[512];
             if (read_child_cstring((pid_t)req.pid, req.data.args[1], gpath, sizeof(gpath)) == 0) {
-                if (substrate_rewrite_guest_path(sysroot, gpath, hpath, sizeof(hpath)) < 0) {
-                    snprintf(hpath, sizeof(hpath), "%s", gpath);
+                int rw_rc = substrate_rewrite_guest_path(sysroot, gpath, hpath, sizeof(hpath));
+                if (rw_rc < 0) {
+                    resp.error = rw_rc;
+                } else if (rw_rc == 0 && nr == SUB_NR_faccessat) {
+                    resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                } else {
+                    const char *acc_path = (rw_rc > 0) ? hpath : gpath;
+                    int dfd = AT_FDCWD;
+                    int close_dfd = 0;
+                    if (acc_path[0] != '/' && (int)req.data.args[0] != AT_FDCWD) {
+                        dfd = open_child_dirfd((pid_t)req.pid, (int)req.data.args[0]);
+                        if (dfd >= 0) close_dfd = 1;
+                    }
+                    int mode = (int)req.data.args[2];
+                    int at_flags = (nr == SUB_NR_faccessat2) ? (int)req.data.args[3] : 0;
+                    int rc = faccessat(dfd, acc_path, mode, at_flags);
+                    if (close_dfd) close(dfd);
+                    resp.val = (rc == 0) ? 0 : -1;
+                    resp.error = (rc == 0) ? 0 : -errno;
                 }
-                int mode = (int)req.data.args[2];
-                int at_flags = (nr == SUB_NR_faccessat2) ? (int)req.data.args[3] : 0;
-                int rc = faccessat(AT_FDCWD, hpath, mode, at_flags);
-                resp.val = (rc == 0) ? 0 : -1;
-                resp.error = (rc == 0) ? 0 : -errno;
+            } else {
+                resp.error = -EFAULT;
+            }
+            (void)ioctl(nfd, SUBSTRATE_SECCOMP_IOCTL_NOTIF_SEND, &resp);
+            continue;
+        }
+
+        if (nr == SUB_NR_newfstatat) {
+            char gpath[512], hpath[512];
+            if (read_child_cstring((pid_t)req.pid, req.data.args[1], gpath, sizeof(gpath)) == 0) {
+                int rw_rc = substrate_rewrite_guest_path(sysroot, gpath, hpath, sizeof(hpath));
+                if (rw_rc < 0) {
+                    resp.error = rw_rc;
+                } else if (rw_rc > 0) {
+                    struct stat st;
+                    memset(&st, 0, sizeof(st));
+                    long rc = syscall(SUB_NR_newfstatat, AT_FDCWD, hpath, &st, (int)req.data.args[3]);
+                    if (rc < 0) {
+                        resp.error = -errno;
+                    } else if (write_child_mem((pid_t)req.pid, req.data.args[2], &st, sizeof(st)) != 0) {
+                        resp.error = -EFAULT;
+                    } else {
+                        resp.val = 0;
+                        resp.error = 0;
+                    }
+                } else {
+                    resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                }
+            } else {
+                resp.error = -EFAULT;
+            }
+            (void)ioctl(nfd, SUBSTRATE_SECCOMP_IOCTL_NOTIF_SEND, &resp);
+            continue;
+        }
+
+        if (nr == SUB_NR_statx) {
+            char gpath[512], hpath[512];
+            if (read_child_cstring((pid_t)req.pid, req.data.args[1], gpath, sizeof(gpath)) == 0) {
+                int rw_rc = substrate_rewrite_guest_path(sysroot, gpath, hpath, sizeof(hpath));
+                if (rw_rc < 0) {
+                    resp.error = rw_rc;
+                } else if (rw_rc > 0) {
+                    uint8_t sx[256];
+                    memset(sx, 0, sizeof(sx));
+                    long rc = syscall(SUB_NR_statx, AT_FDCWD, hpath,
+                                      (int)req.data.args[2], (unsigned int)req.data.args[3], sx);
+                    if (rc < 0) {
+                        resp.error = -errno;
+                    } else if (write_child_mem((pid_t)req.pid, req.data.args[4], sx, sizeof(sx)) != 0) {
+                        resp.error = -EFAULT;
+                    } else {
+                        resp.val = 0;
+                        resp.error = 0;
+                    }
+                } else {
+                    resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                }
+            } else {
+                resp.error = -EFAULT;
+            }
+            (void)ioctl(nfd, SUBSTRATE_SECCOMP_IOCTL_NOTIF_SEND, &resp);
+            continue;
+        }
+
+        if (nr == SUB_NR_readlinkat) {
+            char gpath[512], hpath[512];
+            if (read_child_cstring((pid_t)req.pid, req.data.args[1], gpath, sizeof(gpath)) == 0) {
+                int rw_rc = substrate_rewrite_guest_path(sysroot, gpath, hpath, sizeof(hpath));
+                if (rw_rc < 0) {
+                    resp.error = rw_rc;
+                } else if (rw_rc > 0) {
+                    char lbuf[4096];
+                    size_t cap = (size_t)req.data.args[3];
+                    if (cap > sizeof(lbuf)) cap = sizeof(lbuf);
+                    ssize_t rn = readlinkat(AT_FDCWD, hpath, lbuf, cap);
+                    if (rn < 0) {
+                        resp.error = -errno;
+                    } else if (rn > 0 && write_child_mem((pid_t)req.pid, req.data.args[2], lbuf, (size_t)rn) != 0) {
+                        resp.error = -EFAULT;
+                    } else {
+                        resp.val = (int64_t)rn;
+                        resp.error = 0;
+                    }
+                } else {
+                    resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                }
             } else {
                 resp.error = -EFAULT;
             }
@@ -599,10 +815,13 @@ static int install_seccomp_filter(uint32_t action_vfs, unsigned long flags) {
         BPF_JUMP(BPF_JMP | BPF_JA, 1, 0, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)ENOSYS),
         /* Translated / VFS syscalls -> USER_NOTIF or TRAP */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_openat, 3, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_openat2, 2, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_faccessat, 1, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_faccessat2, 0, 1),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_openat, 6, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_openat2, 5, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_faccessat, 4, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_faccessat2, 3, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_newfstatat, 2, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_statx, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)SUB_NR_readlinkat, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, action_vfs),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
     };
@@ -619,6 +838,113 @@ static int install_seccomp_filter(uint32_t action_vfs, unsigned long flags) {
 }
 
 /* ==================== SCM_RIGHTS Client Handler & Launch ==================== */
+
+#define RUNNER_MAX_TRACKED_JOBS 64
+typedef struct {
+    int pid;
+    int alive;
+    int exit_code;
+} runner_job_track_t;
+
+static pthread_mutex_t g_jobs_mu = PTHREAD_MUTEX_INITIALIZER;
+static runner_job_track_t g_jobs[RUNNER_MAX_TRACKED_JOBS];
+
+static void runner_job_record_start(pid_t pid) {
+    pthread_mutex_lock(&g_jobs_mu);
+    int slot = 0;
+    for (int i = 0; i < RUNNER_MAX_TRACKED_JOBS; i++) {
+        if (g_jobs[i].pid == 0 || !g_jobs[i].alive) {
+            slot = i;
+            if (g_jobs[i].pid == 0) break;
+        }
+    }
+    g_jobs[slot].pid = (int)pid;
+    g_jobs[slot].alive = 1;
+    g_jobs[slot].exit_code = 0;
+    pthread_mutex_unlock(&g_jobs_mu);
+}
+
+static void runner_job_record_exit(pid_t pid, int code) {
+    pthread_mutex_lock(&g_jobs_mu);
+    for (int i = 0; i < RUNNER_MAX_TRACKED_JOBS; i++) {
+        if (g_jobs[i].pid == (int)pid) {
+            g_jobs[i].alive = 0;
+            g_jobs[i].exit_code = code;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_jobs_mu);
+}
+
+static void runner_read_job_info(int pid, int *out_alive, int *out_exit,
+                                 uint64_t *out_pss, uint64_t *out_cpu_ns, uint64_t *out_io) {
+    *out_alive = 0;
+    *out_exit = 0;
+    *out_pss = 0;
+    *out_cpu_ns = 0;
+    *out_io = 0;
+
+    pthread_mutex_lock(&g_jobs_mu);
+    for (int i = 0; i < RUNNER_MAX_TRACKED_JOBS; i++) {
+        if (g_jobs[i].pid == pid) {
+            *out_alive = g_jobs[i].alive;
+            *out_exit = g_jobs[i].exit_code;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_jobs_mu);
+
+    char pbuf[128], txt[1024];
+    snprintf(pbuf, sizeof(pbuf), "/proc/%d/statm", pid);
+    int fd = open(pbuf, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, txt, sizeof(txt) - 1);
+        close(fd);
+        if (n > 0) {
+            txt[n] = '\0';
+            unsigned long sz = 0, rss = 0;
+            if (sscanf(txt, "%lu %lu", &sz, &rss) == 2) {
+                *out_pss = (uint64_t)rss * (uint64_t)sysconf(_SC_PAGESIZE);
+            }
+        }
+    }
+    snprintf(pbuf, sizeof(pbuf), "/proc/%d/stat", pid);
+    fd = open(pbuf, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, txt, sizeof(txt) - 1);
+        close(fd);
+        if (n > 0) {
+            txt[n] = '\0';
+            const char *rp = strrchr(txt, ')');
+            if (rp && rp[1] == ' ') {
+                unsigned long ut = 0, st = 0;
+                char state_ch = 'R';
+                if (sscanf(rp + 2, "%c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu",
+                           &state_ch, &ut, &st) >= 3) {
+                    long hz = sysconf(_SC_CLK_TCK);
+                    if (hz <= 0) hz = 100;
+                    *out_cpu_ns = ((uint64_t)(ut + st) * 1000000000ULL) / (uint64_t)hz;
+                    if (state_ch != 'Z') *out_alive = 1;
+                }
+            }
+        }
+    }
+    snprintf(pbuf, sizeof(pbuf), "/proc/%d/io", pid);
+    fd = open(pbuf, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, txt, sizeof(txt) - 1);
+        close(fd);
+        if (n > 0) {
+            txt[n] = '\0';
+            unsigned long long rb = 0, wb = 0;
+            const char *rline = strstr(txt, "read_bytes:");
+            const char *wline = strstr(txt, "write_bytes:");
+            if (rline) (void)sscanf(rline, "read_bytes: %llu", &rb);
+            if (wline) (void)sscanf(wline, "write_bytes: %llu", &wb);
+            *out_io = (uint64_t)(rb + wb);
+        }
+    }
+}
 
 static int recv_scm_rights(int sock_fd, substrate_runner_msg_t *msg, int out_fds[3], int *out_nfds) {
     char cbuf[CMSG_SPACE(sizeof(int) * 3)];
@@ -699,10 +1025,51 @@ static void *handle_client_thread(void *arg) {
         return NULL;
     }
 
+    if (msg.cmd == 5U && msg.target_pid > 0) {
+        int alive = 0, exit_code = 0;
+        uint64_t pss = 0, cpu_ns = 0, io_b = 0;
+        runner_read_job_info(msg.target_pid, &alive, &exit_code, &pss, &cpu_ns, &io_b);
+        char json[256];
+        int jn = snprintf(json, sizeof(json),
+                          "{\"running\":%s,\"exit_code\":%d,\"pss_bytes\":%llu,\"cpu_ns\":%llu,\"io_bytes\":%llu}\n",
+                          alive ? "true" : "false", exit_code,
+                          (unsigned long long)pss, (unsigned long long)cpu_ns, (unsigned long long)io_b);
+        if (jn > 0) {
+            ssize_t wr = write(cfd, json, (size_t)jn);
+            (void)wr;
+        }
+        for (int i = 0; i < 3; i++) if (fds[i] >= 0) close(fds[i]);
+        close(cfd);
+        return NULL;
+    }
+
+    if (msg.cmd == 6U && msg.target_pid > 0) {
+        int rc = -EINVAL;
+        if (msg.affinity_mask != 0U) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (int c = 0; c < 32; c++) {
+                if (msg.affinity_mask & (1U << c)) CPU_SET(c, &set);
+            }
+            rc = (sched_setaffinity((pid_t)msg.target_pid, sizeof(set), &set) == 0) ? 0 : -errno;
+        }
+        ssize_t wr = write(cfd, &rc, sizeof(rc));
+        (void)wr;
+        for (int i = 0; i < 3; i++) if (fds[i] >= 0) close(fds[i]);
+        close(cfd);
+        return NULL;
+    }
+
+    int is_async = (msg.cmd == 4U);
+
     /* Enforce max_native_no_adb semaphore */
     while (sem_wait(&g_daemon.slots_sem) != 0) {
         if (errno != EINTR) break;
     }
+
+    msg.exe[sizeof(msg.exe) - 1U] = '\0';
+    msg.sysroot[sizeof(msg.sysroot) - 1U] = '\0';
+    msg.arg_str[sizeof(msg.arg_str) - 1U] = '\0';
 
     char resolved_exe[1024];
     const char *sysroot = (msg.sysroot[0] != '\0') ? msg.sysroot : g_daemon.default_sysroot;
@@ -775,12 +1142,20 @@ static void *handle_client_thread(void *arg) {
         char *argv_exec[64];
         int argc_exec = 0;
         argv_exec[argc_exec++] = resolved_exe;
+        size_t arg_limit = msg.arg_bytes;
+        if (arg_limit == 0U && msg.arg_str[0] != '\0') {
+            arg_limit = strnlen(msg.arg_str, sizeof(msg.arg_str));
+        }
+        if (arg_limit > sizeof(msg.arg_str)) {
+            arg_limit = sizeof(msg.arg_str);
+        }
         size_t pos = 0;
-        while (pos < msg.arg_bytes && pos < sizeof(msg.arg_str) && argc_exec < 63) {
+        while (pos < arg_limit && argc_exec < 63) {
             if (msg.arg_str[pos] != '\0') {
                 argv_exec[argc_exec++] = &msg.arg_str[pos];
             }
-            pos += strlen(&msg.arg_str[pos]) + 1U;
+            size_t slen = strnlen(&msg.arg_str[pos], arg_limit - pos);
+            pos += slen + 1U;
         }
         argv_exec[argc_exec] = NULL;
 
@@ -793,6 +1168,7 @@ static void *handle_client_thread(void *arg) {
 
     int status = -1;
     if (pid > 0) {
+        runner_job_record_start(pid);
         if (nfd_sv[0] >= 0) {
             char dummy = 0;
             char cbuf[CMSG_SPACE(sizeof(int))];
@@ -836,20 +1212,31 @@ static void *handle_client_thread(void *arg) {
             close(nfd_sv[0]);
         }
 
+        if (is_async) {
+            int32_t child_pid = (int32_t)pid;
+            ssize_t wr = write(cfd, &child_pid, sizeof(child_pid));
+            (void)wr;
+            close(cfd);
+            cfd = -1;
+        }
+
         int wstatus = 0;
         while (waitpid(pid, &wstatus, 0) < 0) {
             if (errno != EINTR) break;
         }
         status = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) :
                  WIFSIGNALED(wstatus) ? (128 + WTERMSIG(wstatus)) : 1;
+        runner_job_record_exit(pid, status);
     } else {
         if (nfd_sv[0] >= 0) close(nfd_sv[0]);
     }
 
     sem_post(&g_daemon.slots_sem);
-    ssize_t wr = write(cfd, &status, sizeof(status));
-    (void)wr;
-    close(cfd);
+    if (cfd >= 0) {
+        ssize_t wr = write(cfd, &status, sizeof(status));
+        (void)wr;
+        close(cfd);
+    }
     return NULL;
 }
 

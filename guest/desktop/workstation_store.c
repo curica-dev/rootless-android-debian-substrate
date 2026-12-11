@@ -591,8 +591,16 @@ static void on_apk_verified(GObject *source G_GNUC_UNUSED,
     store_log(st, "[fdroid] Verified SHA-256 %s for %s -> /android/apk/install",
               digest, c->pkg_id);
     g_free(digest);
-    substrate_write_async("/android/apk/install", c->apk_path, -1,
+    const char *install_arg = c->apk_path;
+    char *host_apk = NULL;
+    if (g_str_has_prefix(c->apk_path, "/android/storage/shared/")) {
+        host_apk = g_strdup_printf("/storage/emulated/0/%s",
+                                   c->apk_path + strlen("/android/storage/shared/"));
+        install_arg = host_apk;
+    }
+    substrate_write_async("/android/apk/install", install_arg, -1,
                           st->cancellable, on_apk_install_written, c);
+    g_free(host_apk);
 }
 
 static void on_apk_download_done(GObject *source, GAsyncResult *res, gpointer ud) {
@@ -616,15 +624,85 @@ static void on_apk_download_done(GObject *source, GAsyncResult *res, gpointer ud
     g_object_unref(t);
 }
 
+typedef struct {
+    StoreState *st;
+    char *pkg_id;
+    char *label;
+    char *full_url;
+    char *expected_sha256;
+    gint64 expected_size;
+    char *dest_apk;
+} FdroidPrepCtx;
+
+static void fdroid_prep_ctx_free(gpointer p) {
+    FdroidPrepCtx *c = (FdroidPrepCtx *)p;
+    if (!c) return;
+    g_free(c->pkg_id);
+    g_free(c->label);
+    g_free(c->full_url);
+    g_free(c->expected_sha256);
+    g_free(c->dest_apk);
+    g_free(c);
+}
+
+static void fdroid_prepare_dir_thread(GTask *task,
+                                      gpointer source_object G_GNUC_UNUSED,
+                                      gpointer task_data,
+                                      GCancellable *cancellable) {
+    FdroidPrepCtx *p = (FdroidPrepCtx *)task_data;
+    if (g_cancellable_is_cancelled(cancellable)) {
+        g_task_return_boolean(task, FALSE);
+        return;
+    }
+    const char *cache_dir = (access("/android/storage/shared", W_OK) == 0)
+                            ? "/android/storage/shared/Download/substrate-fdroid"
+                            : ((access("/var/cache", W_OK) == 0)
+                               ? "/var/cache/substrate/fdroid"
+                               : "/tmp/substrate-fdroid");
+    g_mkdir_with_parents(cache_dir, 0755);
+    p->dest_apk = g_strdup_printf("%s/%s.apk", cache_dir, p->pkg_id);
+    g_task_return_boolean(task, TRUE);
+}
+
+static void on_fdroid_dir_prepared(GObject *source G_GNUC_UNUSED,
+                                   GAsyncResult *res,
+                                   gpointer ud) {
+    FdroidPrepCtx *p = (FdroidPrepCtx *)ud;
+    StoreState *st = p->st;
+    GError *err = NULL;
+    gboolean ok = g_task_propagate_boolean(G_TASK(res), &err);
+    g_clear_error(&err);
+    if (!ok || !p->dest_apk) {
+        fdroid_prep_ctx_free(p);
+        return;
+    }
+
+    const char *argv[] = { "curl", "-fsSL", "-o", p->dest_apk, p->full_url, NULL };
+    GSubprocess *proc = spawn_in_batch_slice(argv, G_SUBPROCESS_FLAGS_NONE, &err);
+    if (!proc) {
+        store_log(st, "[fdroid] curl spawn failed: %s", err ? err->message : "error");
+        g_clear_error(&err);
+        fdroid_prep_ctx_free(p);
+        return;
+    }
+
+    ApkVerifyCtx *ctx = g_new0(ApkVerifyCtx, 1);
+    ctx->st = st;
+    ctx->pkg_id = g_strdup(p->pkg_id);
+    ctx->label = g_strdup(p->label);
+    ctx->apk_path = g_strdup(p->dest_apk);
+    ctx->expected_sha256 = g_strdup(p->expected_sha256);
+    ctx->expected_size = p->expected_size;
+
+    store_log(st, "[fdroid] Downloading %s…", p->pkg_id);
+    g_subprocess_wait_async(proc, st->cancellable, on_apk_download_done, ctx);
+    g_object_unref(proc);
+    fdroid_prep_ctx_free(p);
+}
+
 static void on_fdroid_install_clicked(GtkButton *b G_GNUC_UNUSED, gpointer ud) {
     FdroidItemCtx *item = (FdroidItemCtx *)ud;
     StoreState *st = item->st;
-
-    const char *cache_dir = (access("/var/cache", W_OK) == 0)
-                            ? "/var/cache/substrate/fdroid"
-                            : "/tmp/substrate-fdroid";
-    g_mkdir_with_parents(cache_dir, 0755);
-    char *dest_apk = g_strdup_printf("%s/%s.apk", cache_dir, item->pkg_id);
 
     const char *base_url = gtk_editable_get_text(GTK_EDITABLE(st->fdroid_url_entry));
     char *repo_base = g_strdup(base_url && base_url[0] ? base_url : "https://f-droid.org/repo");
@@ -637,28 +715,18 @@ static void on_fdroid_install_clicked(GtkButton *b G_GNUC_UNUSED, gpointer ud) {
                                        item->apk_url[0] == '/' ? "" : "/", item->apk_url);
     g_free(repo_base);
 
-    const char *argv[] = { "curl", "-fsSL", "-o", dest_apk, full_url, NULL };
-    GError *err = NULL;
-    GSubprocess *proc = spawn_in_batch_slice(argv, G_SUBPROCESS_FLAGS_NONE, &err);
-    g_free(full_url);
-    if (!proc) {
-        store_log(st, "[fdroid] curl spawn failed: %s", err ? err->message : "error");
-        g_clear_error(&err);
-        g_free(dest_apk);
-        return;
-    }
+    FdroidPrepCtx *p = g_new0(FdroidPrepCtx, 1);
+    p->st = st;
+    p->pkg_id = g_strdup(item->pkg_id);
+    p->label = g_strdup(item->label);
+    p->full_url = full_url;
+    p->expected_sha256 = g_strdup(item->expected_sha256);
+    p->expected_size = item->expected_size;
 
-    ApkVerifyCtx *ctx = g_new0(ApkVerifyCtx, 1);
-    ctx->st = st;
-    ctx->pkg_id = g_strdup(item->pkg_id);
-    ctx->label = g_strdup(item->label);
-    ctx->apk_path = dest_apk;
-    ctx->expected_sha256 = g_strdup(item->expected_sha256);
-    ctx->expected_size = item->expected_size;
-
-    store_log(st, "[fdroid] Downloading %s…", item->pkg_id);
-    g_subprocess_wait_async(proc, st->cancellable, on_apk_download_done, ctx);
-    g_object_unref(proc);
+    GTask *t = g_task_new(NULL, st->cancellable, on_fdroid_dir_prepared, p);
+    g_task_set_task_data(t, p, NULL);
+    g_task_run_in_thread(t, fdroid_prepare_dir_thread);
+    g_object_unref(t);
 }
 
 /* Parse F-Droid index-v2.json packages object */
@@ -725,11 +793,21 @@ static void populate_fdroid_list(StoreState *st, const char *filter) {
             }
         }
 
+        gboolean valid_id = (pkg_id != NULL && pkg_id[0] != '\0' &&
+                             strchr(pkg_id, '/') == NULL && strstr(pkg_id, "..") == NULL);
+        if (valid_id) {
+            for (const char *c = pkg_id; *c; c++) {
+                if (!g_ascii_isalnum(*c) && *c != '.' && *c != '_' && *c != '-') {
+                    valid_id = FALSE;
+                    break;
+                }
+            }
+        }
         gboolean match = (!filter || !filter[0]) ||
                          (pkg_id && strcasestr(pkg_id, filter)) ||
                          (name && strcasestr(name, filter)) ||
                          (summary && strcasestr(summary, filter));
-        if (match && pkg_id && apk_file && is_valid_sha256_hex(sha256)) {
+        if (valid_id && match && pkg_id && apk_file && is_valid_sha256_hex(sha256)) {
             GtkWidget *row = adw_action_row_new();
             adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                           name ? name : pkg_id);
@@ -923,14 +1001,16 @@ static void refresh_installed_apks(StoreState *st) {
 
 static void on_apk_event_line(const char *line, gpointer ud) {
     StoreState *st = (StoreState *)ud;
-    if (strstr(line, "INSTALL") != NULL) {
-        char *pkg = substrate_json_get_string(line, "pkg");
-        if (pkg) {
+    char *ev = substrate_event_get_name(line);
+    if ((ev && strcmp(ev, "INSTALL") == 0) || strstr(line, "INSTALL") != NULL) {
+        char *pkg = substrate_event_get_string(line, "pkg");
+        if (pkg && pkg[0] != '\0' && strchr(pkg, '/') == NULL && strstr(pkg, "..") == NULL) {
             generate_desktop_entry_for_pkg(st, pkg, pkg);
-            g_free(pkg);
         }
+        g_free(pkg);
         refresh_installed_apks(st);
     }
+    g_free(ev);
 }
 
 /* -------------------------------------------------------------------------

@@ -99,10 +99,29 @@ cat << 'EOF' > "$STAGE/etc/apt/apt.conf.d/99-substrate-sync"
 DPkg::Post-Invoke { "/usr/bin/app-kill --notify-apt-sync || true"; };
 EOF
 
-# 4. Disable XWayland in Phoc (eliminates wlroots XWayland attack surface & +3.1ms latency)
+# 4. Disable XWayland in Phoc & register PipeWire AAudio sink
 cat << 'EOF' > "$STAGE/etc/phosh/phoc.ini"
 [core]
 xwayland = false
+EOF
+mkdir -p "$STAGE/etc/pipewire/pipewire.conf.d"
+cat << 'EOF' > "$STAGE/etc/pipewire/pipewire.conf.d/50-substrate-aaudio.conf"
+context.spa-libs = {
+    api.substrate.aaudio.* = substrate/libspa-substrate-aaudio
+}
+context.objects = [
+    { factory = adapter
+      args = {
+          factory.name     = api.substrate.aaudio.sink
+          node.name        = "substrate-aaudio-sink"
+          node.description = "Mobile Debian AAudio Low-Latency Sink"
+          media.class      = "Audio/Sink"
+          audio.format     = "S16LE"
+          audio.rate       = 48000
+          audio.channels   = 2
+      }
+    }
+]
 EOF
 
 # 5. Chain OpenSSL 3.5 hybrid PQC preferences safely without disturbing [provider_sect]

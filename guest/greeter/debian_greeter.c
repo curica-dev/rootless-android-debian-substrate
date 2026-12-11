@@ -304,6 +304,44 @@ static void on_usb_unlock_written(GObject *source G_GNUC_UNUSED,
                                    on_pivot_session_done, st);
 }
 
+static void on_luks_verify_succeeded_reported(GObject *source G_GNUC_UNUSED,
+                                            GAsyncResult *res,
+                                            gpointer user_data) {
+    GreeterState *st = (GreeterState *)user_data;
+    GError *err = NULL;
+    (void)substrate_luks_report_result_finish(res, NULL, &err);
+    g_clear_error(&err);
+
+    gtk_label_set_text(GTK_LABEL(st->status_label),
+                       "Re-enabling USB data signaling & pivoting session…");
+    /* Host re-enables USB signaling only on explicit unlock after cryptsetup succeeds */
+    substrate_write_async(POWER_CTL_PATH, "unlock", 6,
+                          st->cancellable, on_usb_unlock_written, st);
+}
+
+static void on_luks_verify_failed_reported(GObject *source G_GNUC_UNUSED,
+                                         GAsyncResult *res,
+                                         gpointer user_data) {
+    GreeterState *st = (GreeterState *)user_data;
+    GError *err = NULL;
+    int retry_sec = 0;
+    (void)substrate_luks_report_result_finish(res, &retry_sec, &err);
+    g_clear_error(&err);
+
+    st->unlocking = FALSE;
+    gtk_spinner_stop(GTK_SPINNER(st->spinner));
+    gtk_widget_set_visible(st->spinner, FALSE);
+    if (retry_sec > 0) {
+        start_backoff_countdown(st, retry_sec);
+        gtk_label_set_text(GTK_LABEL(st->status_label),
+                           "Incorrect credential — backoff active");
+    } else {
+        gtk_label_set_text(GTK_LABEL(st->status_label),
+                           "Invalid PIN or passphrase — storage unlock rejected");
+    }
+    set_inputs_sensitive(st, TRUE);
+}
+
 static void on_persist_unlocked(GObject *source G_GNUC_UNUSED,
                                 GAsyncResult *res,
                                 gpointer user_data) {
@@ -311,21 +349,16 @@ static void on_persist_unlocked(GObject *source G_GNUC_UNUSED,
     GError *err = NULL;
     gboolean ok = g_task_propagate_boolean(G_TASK(res), &err);
     if (!ok) {
-        st->unlocking = FALSE;
-        gtk_spinner_stop(GTK_SPINNER(st->spinner));
-        gtk_widget_set_visible(st->spinner, FALSE);
         gtk_label_set_text(GTK_LABEL(st->status_label),
-                           err ? err->message : "Storage unlock failed");
+                           err ? err->message : "Storage unlock failed — recording backoff");
         g_clear_error(&err);
-        set_inputs_sensitive(st, TRUE);
+        substrate_luks_report_result_async(LUKS_SEAL_PATH, FALSE, st->cancellable,
+                                           on_luks_verify_failed_reported, st);
         return;
     }
 
-    gtk_label_set_text(GTK_LABEL(st->status_label),
-                       "Re-enabling USB data signaling & pivoting session…");
-    /* Host re-enables USB signaling on unseal or explicit unlock command */
-    substrate_write_async(POWER_CTL_PATH, "unlock", 6,
-                          st->cancellable, on_usb_unlock_written, st);
+    substrate_luks_report_result_async(LUKS_SEAL_PATH, TRUE, st->cancellable,
+                                       on_luks_verify_succeeded_reported, st);
 }
 
 static void on_luks_unsealed(GObject *source G_GNUC_UNUSED,
@@ -477,9 +510,9 @@ static void on_biometric_event_line(const char *line, gpointer user_data) {
     GreeterState *st = (GreeterState *)user_data;
     if (!line || st->unlocking || st->backoff_remaining > 0) return;
 
-    char *ev = substrate_json_get_string(line, "event");
-    char *status = substrate_json_get_string(line, "status");
-    char *token = substrate_json_get_string(line, "token");
+    char *ev = substrate_event_get_name(line);
+    char *status = substrate_event_get_string(line, "status");
+    char *token = substrate_event_get_string(line, "token");
     gboolean ok = substrate_json_get_bool(line, "authenticated", FALSE);
 
     if (ok ||
@@ -491,7 +524,7 @@ static void on_biometric_event_line(const char *line, gpointer user_data) {
         const char *sec = (token && token[0] != '\0') ? token : "__BIOMETRIC_OK__";
         submit_secret(st, sec);
     } else if (ev && g_ascii_strcasecmp(ev, "FAILED") == 0) {
-        int retry = (int)substrate_json_get_int64(line, "retry_after_sec", 0);
+        int retry = (int)substrate_event_get_int64(line, "retry_after_sec", 0);
         if (retry > 0) {
             start_backoff_countdown(st, retry);
         } else {
@@ -500,7 +533,7 @@ static void on_biometric_event_line(const char *line, gpointer user_data) {
         }
     } else if (ev && g_ascii_strcasecmp(ev, "ERROR") == 0) {
         st->bio_active = FALSE;
-        char *msg = substrate_json_get_string(line, "message");
+        char *msg = substrate_event_get_string(line, "message");
         gtk_label_set_text(GTK_LABEL(st->status_label),
                            msg ? msg : "Biometric sensor error");
         g_free(msg);
@@ -563,7 +596,8 @@ static void on_attestation_read(GObject *source G_GNUC_UNUSED,
     gboolean verified = substrate_json_get_bool(json, "verified", TRUE);
     char *mldsa = substrate_json_get_string(json, "mldsa87");
     char *slhdsa = substrate_json_get_string(json, "slhdsa256s");
-    char *verity = substrate_json_get_string(json, "dm_verity_root");
+    char *verity = substrate_json_get_string(json, "dm_verity_sha256_root");
+    if (!verity) verity = substrate_json_get_string(json, "dm_verity_root");
     gint64 epoch = substrate_json_get_int64(json, "build_epoch_utc", 0);
 
     char summary[512];
@@ -790,6 +824,13 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
     substrate_read_async(ATTESTATION_PATH, 8192, st->cancellable, on_attestation_read, st);
 
     gtk_window_present(GTK_WINDOW(st->window));
+
+    int cfd = open("/dev/console", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (cfd >= 0) {
+        ssize_t wr = write(cfd, "SUBSTRATE_STAGE=5\n", 18);
+        (void)wr;
+        close(cfd);
+    }
 }
 
 static void on_shutdown(GApplication *app G_GNUC_UNUSED, gpointer user_data) {

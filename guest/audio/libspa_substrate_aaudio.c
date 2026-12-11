@@ -621,9 +621,13 @@ static int impl_node_process(void *object) {
         uint32_t off = buf->datas[0].chunk->offset;
         const uint8_t *src = (const uint8_t *)buf->datas[0].data + off;
 
+        float gain = impl->mute ? 0.0f : impl->volume;
+        if (gain < 0.0f) gain = 0.0f;
+        if (gain > 4.0f) gain = 4.0f;
+
         if (impl->fmt.format == SPA_AUDIO_FORMAT_F32_LE) {
             uint32_t nframes = sz / (sizeof(float) * SUBSTRATE_AUDIO_CHANNELS);
-            if (impl->mute) {
+            if (impl->mute || gain == 0.0f) {
                 int16_t zeros[2048 * 2] = {0};
                 uint32_t rem = nframes;
                 while (rem > 0) {
@@ -631,18 +635,70 @@ static int impl_node_process(void *object) {
                     (void)substrate_aaudio_ring_write_s16(impl->shm, impl->event_fd, zeros, c);
                     rem -= c;
                 }
-            } else {
+            } else if (gain == 1.0f) {
                 uint32_t wr = substrate_aaudio_ring_write_f32(impl->shm, impl->event_fd,
                                                               (const float *)src, nframes);
                 if (wr < nframes && impl->callbacks.funcs)
                     spa_node_call_xrun(&impl->callbacks, now_ns / 1000ULL, 0, NULL);
+            } else {
+                const float *fsrc = (const float *)src;
+                int16_t tmp[2048 * 2];
+                uint32_t done = 0;
+                while (done < nframes) {
+                    uint32_t c = nframes - done;
+                    if (c > 2048U) c = 2048U;
+                    for (uint32_t i = 0; i < c * 2U; i++) {
+                        float v = fsrc[done * 2U + i] * gain;
+                        if (v > 1.0f) v = 1.0f;
+                        else if (v < -1.0f) v = -1.0f;
+                        tmp[i] = (int16_t)(v * 32767.0f);
+                    }
+                    uint32_t wr = substrate_aaudio_ring_write_s16(impl->shm, impl->event_fd, tmp, c);
+                    done += wr;
+                    if (wr < c) {
+                        if (impl->callbacks.funcs)
+                            spa_node_call_xrun(&impl->callbacks, now_ns / 1000ULL, 0, NULL);
+                        break;
+                    }
+                }
             }
         } else {
             uint32_t nframes = sz / (sizeof(int16_t) * SUBSTRATE_AUDIO_CHANNELS);
-            uint32_t wr = substrate_aaudio_ring_write_s16(impl->shm, impl->event_fd,
-                                                          (const int16_t *)src, nframes);
-            if (wr < nframes && impl->callbacks.funcs)
-                spa_node_call_xrun(&impl->callbacks, now_ns / 1000ULL, 0, NULL);
+            if (impl->mute || gain == 0.0f) {
+                int16_t zeros[2048 * 2] = {0};
+                uint32_t rem = nframes;
+                while (rem > 0) {
+                    uint32_t c = (rem > 2048U) ? 2048U : rem;
+                    (void)substrate_aaudio_ring_write_s16(impl->shm, impl->event_fd, zeros, c);
+                    rem -= c;
+                }
+            } else if (gain == 1.0f) {
+                uint32_t wr = substrate_aaudio_ring_write_s16(impl->shm, impl->event_fd,
+                                                              (const int16_t *)src, nframes);
+                if (wr < nframes && impl->callbacks.funcs)
+                    spa_node_call_xrun(&impl->callbacks, now_ns / 1000ULL, 0, NULL);
+            } else {
+                const int16_t *ssrc = (const int16_t *)src;
+                int16_t tmp[2048 * 2];
+                uint32_t done = 0;
+                while (done < nframes) {
+                    uint32_t c = nframes - done;
+                    if (c > 2048U) c = 2048U;
+                    for (uint32_t i = 0; i < c * 2U; i++) {
+                        float v = (float)ssrc[done * 2U + i] * gain;
+                        if (v > 32767.0f) v = 32767.0f;
+                        else if (v < -32768.0f) v = -32768.0f;
+                        tmp[i] = (int16_t)v;
+                    }
+                    uint32_t wr = substrate_aaudio_ring_write_s16(impl->shm, impl->event_fd, tmp, c);
+                    done += wr;
+                    if (wr < c) {
+                        if (impl->callbacks.funcs)
+                            spa_node_call_xrun(&impl->callbacks, now_ns / 1000ULL, 0, NULL);
+                        break;
+                    }
+                }
+            }
         }
     }
 

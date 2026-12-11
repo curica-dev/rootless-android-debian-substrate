@@ -443,12 +443,13 @@ void symbiote_trampoline_c(long *sp) {
         else if (a[0] == AT_BASE)  a[1] = (long)load_base;
     }
 
+    register uintptr_t x16_entry __asm__("x16") = entry;
     __asm__ volatile(
         "mov sp, %0\n"
         "mov x0, #0\n"
         "br %1\n"
         :
-        : "r"(sp), "r"(entry)
+        : "r"(sp), "r"(x16_entry)
         : "x0", "memory");
     __builtin_unreachable();
 }

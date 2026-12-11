@@ -864,6 +864,77 @@ static inline gboolean substrate_luks_unseal_finish(GAsyncResult *result,
     return TRUE;
 }
 
+static inline void substrate_luks_report_thread(GTask *task,
+                                                gpointer source_object G_GNUC_UNUSED,
+                                                gpointer task_data,
+                                                GCancellable *cancellable) {
+    SubstrateLuksReq *req = (SubstrateLuksReq *)task_data;
+    if (g_cancellable_set_error_if_cancelled(cancellable, NULL)) {
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Cancelled");
+        return;
+    }
+    gboolean ok_flag = (req->secret && req->secret_len > 0 && req->secret[0] == '1');
+    const char *payload = ok_flag ? "{\"action\":\"verify_succeeded\"}\n"
+                                  : "{\"action\":\"verify_failed\"}\n";
+    int fd = open(req->path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        int err = errno;
+        g_task_return_new_error(task, G_IO_ERROR, g_io_error_from_errno(err),
+                                "open(%s) failed: %s", req->path, g_strerror(err));
+        return;
+    }
+    size_t plen = strlen(payload);
+    size_t off = 0;
+    while (off < plen) {
+        ssize_t w = write(fd, payload + off, plen - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            close(fd);
+            g_task_return_new_error(task, G_IO_ERROR, g_io_error_from_errno(err),
+                                    "write(%s) failed: %s", req->path, g_strerror(err));
+            return;
+        }
+        off += (size_t)w;
+    }
+    char reply[512];
+    ssize_t rlen = read(fd, reply, sizeof(reply) - 1);
+    close(fd);
+    reply[rlen > 0 ? rlen : 0] = '\0';
+    int retry_sec = substrate_parse_retry_after(reply);
+    SubstrateLuksRes *res = g_new0(SubstrateLuksRes, 1);
+    res->memfd = ok_flag ? 0 : -1;
+    res->retry_after_sec = retry_sec;
+    g_task_return_pointer(task, res, substrate_luks_res_free);
+}
+
+static inline void substrate_luks_report_result_async(const char *path,
+                                                      gboolean succeeded,
+                                                      GCancellable *cancellable,
+                                                      GAsyncReadyCallback callback,
+                                                      gpointer user_data) {
+    GTask *task = g_task_new(NULL, cancellable, callback, user_data);
+    SubstrateLuksReq *req = g_new0(SubstrateLuksReq, 1);
+    req->path = g_strdup(path);
+    req->secret_len = 1;
+    req->secret = (guint8 *)g_strdup(succeeded ? "1" : "0");
+    g_task_set_task_data(task, req, substrate_luks_req_free);
+    g_task_run_in_thread(task, substrate_luks_report_thread);
+    g_object_unref(task);
+}
+
+static inline gboolean substrate_luks_report_result_finish(GAsyncResult *result,
+                                                           int *out_retry_after_sec,
+                                                           GError **error) {
+    if (out_retry_after_sec) *out_retry_after_sec = 0;
+    SubstrateLuksRes *res = (SubstrateLuksRes *)g_task_propagate_pointer(G_TASK(result), error);
+    if (!res) return FALSE;
+    if (out_retry_after_sec) *out_retry_after_sec = res->retry_after_sec;
+    gboolean ok = (res->memfd >= 0);
+    g_free(res);
+    return ok;
+}
+
 /* -------------------------------------------------------------------------
  * 5. Non-blocking /run/substrate-initd.sock Datagram Helpers
  * ------------------------------------------------------------------------- */
@@ -1501,6 +1572,36 @@ static inline void substrate_json_iter_array_strings(const char *arr_json,
         }
         p = vend;
     }
+}
+
+static inline char *substrate_event_get_name(const char *json) {
+    char *ev = substrate_json_get_string(json, "event");
+    if (!ev) ev = substrate_json_get_string(json, "type");
+    return ev;
+}
+
+static inline char *substrate_event_get_string(const char *json, const char *key) {
+    char *v = substrate_json_get_string(json, key);
+    if (v) return v;
+    char *data = substrate_json_find_field_raw(json, "data");
+    if (data) {
+        v = substrate_json_get_string(data, key);
+        g_free(data);
+    }
+    return v;
+}
+
+static inline gint64 substrate_event_get_int64(const char *json, const char *key, gint64 defval) {
+    gint64 sentinel = G_MININT64 + 7;
+    gint64 v = substrate_json_get_int64(json, key, sentinel);
+    if (v != sentinel) return v;
+    char *data = substrate_json_find_field_raw(json, "data");
+    if (data) {
+        v = substrate_json_get_int64(data, key, sentinel);
+        g_free(data);
+        if (v != sentinel) return v;
+    }
+    return defval;
 }
 
 #ifdef __cplusplus

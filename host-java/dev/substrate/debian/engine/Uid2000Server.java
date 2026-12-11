@@ -51,10 +51,25 @@ public final class Uid2000Server extends Binder {
     public static final int TX_SHELL_CMD = IBinder.FIRST_CALL_TRANSACTION + 5;
     public static final int TX_CACHE_STATS = IBinder.FIRST_CALL_TRANSACTION + 6;
     public static final int TX_CACHE_PURGE = IBinder.FIRST_CALL_TRANSACTION + 7;
+    public static final int TX_KILL_JOB = IBinder.FIRST_CALL_TRANSACTION + 8;
+    public static final int TX_SET_AFFINITY = IBinder.FIRST_CALL_TRANSACTION + 9;
+    public static final int TX_JOB_STATS = IBinder.FIRST_CALL_TRANSACTION + 10;
+
+    private static final class NativeJobEntry {
+        final Process proc;
+        final int pid;
+        volatile boolean alive = true;
+        volatile int exitCode = 0;
+
+        NativeJobEntry(Process proc, int pid) {
+            this.proc = proc;
+            this.pid = pid;
+        }
+    }
 
     private final ExecutorService workers = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<Integer, Process> logdProcesses = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<Integer, Process> nativeProcesses = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, NativeJobEntry> nativeProcesses = new ConcurrentHashMap<>();
     private final File cacheDir = new File(NATIVE_CACHE_DIR);
     private volatile long cacheHits = 0L;
     private volatile long cacheMisses = 0L;
@@ -196,6 +211,7 @@ public final class Uid2000Server extends Binder {
                 Bundle out = handleExecNative(jsonSpec);
                 reply.writeNoException();
                 reply.writeBundle(out);
+                closeBundlePfds(out);
                 return true;
             }
 
@@ -205,6 +221,7 @@ public final class Uid2000Server extends Binder {
                 Bundle out = startLogdDemux(targetPid);
                 reply.writeNoException();
                 reply.writeBundle(out);
+                closeBundlePfds(out);
                 return true;
             }
 
@@ -256,8 +273,50 @@ public final class Uid2000Server extends Binder {
                 return true;
             }
 
+            case TX_KILL_JOB: {
+                data.enforceInterface(DESCRIPTOR);
+                int targetPid = data.readInt();
+                int sig = data.readInt();
+                int rc = killNativeJob(targetPid, sig);
+                reply.writeNoException();
+                reply.writeInt(rc);
+                return true;
+            }
+
+            case TX_SET_AFFINITY: {
+                data.enforceInterface(DESCRIPTOR);
+                int targetPid = data.readInt();
+                String cores = data.readString();
+                int rc = setNativeAffinity(targetPid, cores);
+                reply.writeNoException();
+                reply.writeInt(rc);
+                return true;
+            }
+
+            case TX_JOB_STATS: {
+                data.enforceInterface(DESCRIPTOR);
+                int targetPid = data.readInt();
+                String statsJson = getNativeJobStatsJson(targetPid);
+                reply.writeNoException();
+                reply.writeString(statsJson);
+                return true;
+            }
+
             default:
                 return super.onTransact(code, data, reply, flags);
+        }
+    }
+
+    private static void closeBundlePfds(Bundle b) {
+        if (b == null) return;
+        for (String k : new String[] { "stdin_fd", "stdout_fd", "stderr_fd" }) {
+            try {
+                @SuppressWarnings("deprecation")
+                Object o = b.getParcelable(k);
+                if (o instanceof ParcelFileDescriptor) {
+                    ((ParcelFileDescriptor) o).close();
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -267,12 +326,24 @@ public final class Uid2000Server extends Binder {
 
     private Bundle handleExecNative(String jsonSpec) {
         Bundle b = new Bundle();
+        ParcelFileDescriptor[] stdinPipe = null;
+        ParcelFileDescriptor[] stdoutPipe = null;
+        ParcelFileDescriptor[] stderrPipe = null;
         try {
             JSONObject spec = new JSONObject(jsonSpec);
             String exe = spec.getString("exe");
             String cores = spec.optString("cores", "");
             String cwd = spec.optString("cwd", "/data/local/tmp");
+            String sysroot = spec.optString("sysroot", "");
             JSONArray argvArr = spec.optJSONArray("argv");
+            JSONArray envArr = spec.optJSONArray("env");
+
+            if (!sysroot.isEmpty() && exe.startsWith("/") && !new File(exe).isFile()) {
+                File cand = new File(sysroot + exe);
+                if (cand.isFile()) {
+                    exe = cand.getAbsolutePath();
+                }
+            }
 
             String launchBin = stageInNativeCacheIfReadable(exe);
             java.util.List<String> cmd = new java.util.ArrayList<>();
@@ -282,7 +353,7 @@ public final class Uid2000Server extends Binder {
             }
             cmd.add(launchBin);
             if (argvArr != null) {
-                for (int i = 0; i < argvArr.length(); i++) {
+                for (int i = 1; i < argvArr.length(); i++) {
                     cmd.add(argvArr.getString(i));
                 }
             }
@@ -290,35 +361,137 @@ public final class Uid2000Server extends Binder {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             File cwdFile = new File(cwd);
             if (cwdFile.isDirectory()) pb.directory(cwdFile);
+            if (envArr != null) {
+                Map<String, String> env = pb.environment();
+                for (int i = 0; i < envArr.length(); i++) {
+                    String kv = envArr.getString(i);
+                    int eq = kv.indexOf('=');
+                    if (eq > 0) {
+                        env.put(kv.substring(0, eq), kv.substring(eq + 1));
+                    }
+                }
+            }
 
             Process proc = pb.start();
             int hostPid = extractPid(proc);
-            nativeProcesses.put(hostPid, proc);
+            NativeJobEntry entry = new NativeJobEntry(proc, hostPid);
+            nativeProcesses.put(hostPid, entry);
+            workers.execute(() -> {
+                try {
+                    entry.exitCode = proc.waitFor();
+                } catch (Throwable ignored) {
+                    entry.exitCode = -1;
+                } finally {
+                    entry.alive = false;
+                }
+            });
 
-            ParcelFileDescriptor[] stdinPipe = ParcelFileDescriptor.createPipe();
-            ParcelFileDescriptor[] stdoutPipe = ParcelFileDescriptor.createPipe();
-            ParcelFileDescriptor[] stderrPipe = ParcelFileDescriptor.createPipe();
+            stdinPipe = ParcelFileDescriptor.createPipe();
+            stdoutPipe = ParcelFileDescriptor.createPipe();
+            stderrPipe = ParcelFileDescriptor.createPipe();
 
+            final ParcelFileDescriptor stdinRead = stdinPipe[0];
+            final ParcelFileDescriptor stdoutWrite = stdoutPipe[1];
+            final ParcelFileDescriptor stderrWrite = stderrPipe[1];
             workers.execute(() -> pumpStream(
-                    new ParcelFileDescriptor.AutoCloseInputStream(stdinPipe[0]), proc.getOutputStream()));
+                    new ParcelFileDescriptor.AutoCloseInputStream(stdinRead), proc.getOutputStream()));
             workers.execute(() -> pumpStream(
-                    proc.getInputStream(), new ParcelFileDescriptor.AutoCloseOutputStream(stdoutPipe[1])));
+                    proc.getInputStream(), new ParcelFileDescriptor.AutoCloseOutputStream(stdoutWrite)));
             workers.execute(() -> pumpStream(
-                    proc.getErrorStream(), new ParcelFileDescriptor.AutoCloseOutputStream(stderrPipe[1])));
+                    proc.getErrorStream(), new ParcelFileDescriptor.AutoCloseOutputStream(stderrWrite)));
 
             b.putInt("rc", 0);
             b.putInt("host_pid", hostPid);
             b.putParcelable("stdin_fd", stdinPipe[1]);
             b.putParcelable("stdout_fd", stdoutPipe[0]);
             b.putParcelable("stderr_fd", stderrPipe[0]);
-            try { stdinPipe[1].close(); } catch (IOException ignored) {}
-            try { stdoutPipe[0].close(); } catch (IOException ignored) {}
-            try { stderrPipe[0].close(); } catch (IOException ignored) {}
         } catch (Throwable t) {
+            closeQuietly(stdinPipe);
+            closeQuietly(stdoutPipe);
+            closeQuietly(stderrPipe);
             b.putInt("rc", -1);
             b.putString("error", t.getMessage());
         }
         return b;
+    }
+
+    private int killNativeJob(int pid, int sig) {
+        if (pid <= 0) return -22;
+        int sendSig = (sig > 0) ? sig : 9;
+        try {
+            Os.kill(pid, sendSig);
+            return 0;
+        } catch (Throwable t) {
+            NativeJobEntry entry = nativeProcesses.get(pid);
+            if (entry != null && entry.proc != null) {
+                if (sendSig == 9) entry.proc.destroyForcibly();
+                else entry.proc.destroy();
+                return 0;
+            }
+            return -2;
+        }
+    }
+
+    private int setNativeAffinity(int pid, String cores) {
+        if (pid <= 0 || cores == null || cores.trim().isEmpty()) return -22;
+        String clean = cores.trim().replaceFirst("^0[xX]", "");
+        if (!clean.matches("[0-9a-fA-F]+")) return -22;
+        runShell("taskset -p " + clean + " " + pid);
+        return 0;
+    }
+
+    private String getNativeJobStatsJson(int pid) {
+        NativeJobEntry entry = nativeProcesses.get(pid);
+        boolean alive = (entry != null) ? entry.alive : new File("/proc/" + pid).isDirectory();
+        int exitCode = (entry != null) ? entry.exitCode : 0;
+        long pssBytes = 0L;
+        long cpuNs = 0L;
+        long ioBytes = 0L;
+        try {
+            File statm = new File("/proc/" + pid + "/statm");
+            if (statm.isFile()) {
+                String[] tok = readSmallProcFile(statm).trim().split("\\s+");
+                if (tok.length >= 2) {
+                    pssBytes = Long.parseLong(tok[1]) * 4096L;
+                }
+            }
+            File stat = new File("/proc/" + pid + "/stat");
+            if (stat.isFile()) {
+                String txt = readSmallProcFile(stat);
+                int rp = txt.lastIndexOf(')');
+                if (rp > 0 && rp + 2 < txt.length()) {
+                    String[] tok = txt.substring(rp + 2).trim().split("\\s+");
+                    if (tok.length >= 13) {
+                        long ut = Long.parseLong(tok[11]);
+                        long st = Long.parseLong(tok[12]);
+                        cpuNs = (ut + st) * 10_000_000L;
+                        if (!"Z".equals(tok[0])) alive = true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "{\"running\":" + alive
+                + ",\"exit_code\":" + exitCode
+                + ",\"pss_bytes\":" + pssBytes
+                + ",\"cpu_ns\":" + cpuNs
+                + ",\"io_bytes\":" + ioBytes + "}";
+    }
+
+    private static String readSmallProcFile(File f) throws IOException {
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] buf = new byte[1024];
+            int n = fis.read(buf);
+            return (n > 0) ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+        }
+    }
+
+    private static void closeQuietly(ParcelFileDescriptor[] pair) {
+        if (pair == null) return;
+        for (ParcelFileDescriptor pfd : pair) {
+            if (pfd != null) {
+                try { pfd.close(); } catch (IOException ignored) {}
+            }
+        }
     }
 
     private String stageInNativeCacheIfReadable(String exePath) {

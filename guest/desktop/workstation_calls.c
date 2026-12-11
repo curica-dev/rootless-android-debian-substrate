@@ -640,13 +640,13 @@ static void on_sms_send_clicked(GtkButton *b G_GNUC_UNUSED, gpointer ud) {
 
 static void on_telephony_event_line(const char *line, gpointer ud) {
     CallsState *st = (CallsState *)ud;
-    char *ev = substrate_json_get_string(line, "event");
+    char *ev = substrate_event_get_name(line);
     if (!ev) return;
 
     if (strcmp(ev, "RINGING") == 0 || strcmp(ev, "ACTIVE") == 0 || strcmp(ev, "ENDED") == 0) {
         refresh_calls_list(st);
     } else if (strcmp(ev, "SMS_RECEIVED") == 0) {
-        int slot = (int)substrate_json_get_int64(line, "slot", 1);
+        int slot = (int)substrate_event_get_int64(line, "slot", 1);
         handle_sms_jsonl_line(st, slot, line);
     }
     g_free(ev);

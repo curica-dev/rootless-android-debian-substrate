@@ -114,6 +114,18 @@ cc -std=c11 -O2 -Wno-format-truncation -pthread $SPA_CFLAGS \
     -o "$ROOT_DIR/build/guest-core/test_guest_core"
 "$ROOT_DIR/build/guest-core/test_guest_core"
 
+JDK_HOME="$(discover_jdk24)" || fail "JDK 24+ not found"
+JAVA_TEST_DIR="$TMP_DIR/java-test-classes"
+mkdir -p "$JAVA_TEST_DIR"
+"$JDK_HOME/bin/javac" --release 17 -cp "$TC/jars/android-37-hidden.jar" \
+    -d "$JAVA_TEST_DIR" \
+    "$ROOT_DIR"/host-java/dev/substrate/debian/SubstrateApp.java \
+    "$ROOT_DIR"/host-java/dev/substrate/debian/bus/*.java \
+    "$ROOT_DIR"/host-java/dev/substrate/debian/engine/*.java \
+    "$ROOT_DIR"/host-java/dev/substrate/debian/ui/*.java \
+    "$ROOT_DIR/tests/test_java_crypto_and_spake2.java"
+"$JDK_HOME/bin/java" -cp "$JAVA_TEST_DIR:$TC/jars/android-37-hidden.jar" test_java_crypto_and_spake2
+
 log "=== 3/6 Building & Inspecting Initramfs (aarch64 static /init) ==="
 "$ROOT_DIR/build-initramfs.sh"
 INITRAMFS="$ROOT_DIR/build/initramfs/initramfs.cpio.zst"

@@ -315,6 +315,98 @@ static void on_telephony_info_read(GObject *source G_GNUC_UNUSED,
     g_free(json);
 }
 
+static void on_qs_wifi_en_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    GError *err = NULL;
+    char *txt = substrate_read_finish(res, NULL, &err);
+    g_clear_error(&err);
+    if (!txt) return;
+    g_strstrip(txt);
+    st->wifi_on = (strcmp(txt, "1") == 0);
+    gtk_button_set_label(GTK_BUTTON(st->wifi_btn), st->wifi_on ? "Wi-Fi: ON" : "Wi-Fi: OFF");
+    g_free(txt);
+}
+
+static void on_qs_cell_en_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    GError *err = NULL;
+    char *txt = substrate_read_finish(res, NULL, &err);
+    g_clear_error(&err);
+    if (!txt) return;
+    g_strstrip(txt);
+    st->cell_on = (strcmp(txt, "1") == 0);
+    gtk_button_set_label(GTK_BUTTON(st->cell_btn), st->cell_on ? "Cellular: ON" : "Cellular: OFF");
+    g_free(txt);
+}
+
+static void on_qs_bt_en_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    GError *err = NULL;
+    char *txt = substrate_read_finish(res, NULL, &err);
+    g_clear_error(&err);
+    if (!txt) return;
+    g_strstrip(txt);
+    st->bt_on = (strcmp(txt, "1") == 0);
+    gtk_button_set_label(GTK_BUTTON(st->bt_btn), st->bt_on ? "Bluetooth: ON" : "Bluetooth: OFF");
+    g_free(txt);
+}
+
+static void on_qs_autobright_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    GError *err = NULL;
+    char *txt = substrate_read_finish(res, NULL, &err);
+    g_clear_error(&err);
+    if (!txt) return;
+    g_strstrip(txt);
+    st->auto_brightness = (strcmp(txt, "1") == 0);
+    gtk_button_set_label(GTK_BUTTON(st->autobright_btn),
+                         st->auto_brightness ? "Auto-Bright: ON" : "Auto-Bright: OFF");
+    g_free(txt);
+}
+
+static void on_qs_mic_mute_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    GError *err = NULL;
+    char *txt = substrate_read_finish(res, NULL, &err);
+    g_clear_error(&err);
+    if (!txt) return;
+    g_strstrip(txt);
+    st->mic_muted = (strcmp(txt, "1") == 0);
+    gtk_button_set_label(GTK_BUTTON(st->mic_mute_btn),
+                         st->mic_muted ? "Mic: MUTED" : "Mic: LIVE");
+    g_free(txt);
+}
+
+static void on_qs_brightness_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    GError *err = NULL;
+    char *txt = substrate_read_finish(res, NULL, &err);
+    g_clear_error(&err);
+    if (!txt) return;
+    int val = atoi(txt);
+    if (val >= 0 && val <= 255) {
+        st->updating_controls = TRUE;
+        gtk_range_set_value(GTK_RANGE(st->brightness_scale), (double)val);
+        st->updating_controls = FALSE;
+    }
+    g_free(txt);
+}
+
+static void on_qs_volume_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    GError *err = NULL;
+    char *txt = substrate_read_finish(res, NULL, &err);
+    g_clear_error(&err);
+    if (!txt) return;
+    int val = atoi(txt);
+    if (val >= 0 && val <= 100) {
+        st->updating_controls = TRUE;
+        gtk_range_set_value(GTK_RANGE(st->volume_scale), (double)val);
+        st->updating_controls = FALSE;
+    }
+    g_free(txt);
+}
+
 /* -------------------------------------------------------------------------
  * mlockall()-Resident RAM-Pill Task Killer
  * ------------------------------------------------------------------------- */
@@ -599,15 +691,37 @@ static void add_notif_action_btn_cb(const char *label, gpointer user_data) {
     gtk_box_append(GTK_BOX(it->actions_box), b);
 }
 
+static void add_notif_action_obj_cb(const char *obj_json, gpointer user_data) {
+    NotifButtonIter *it = (NotifButtonIter *)user_data;
+    char *title = substrate_json_get_string(obj_json, "title");
+    int idx = (int)substrate_json_get_int64(obj_json, "index", it->idx);
+    if (!title || !title[0]) {
+        g_free(title);
+        return;
+    }
+    GtkWidget *b = gtk_button_new_with_label(title);
+    NotifActionCtx *ctx = g_new0(NotifActionCtx, 1);
+    ctx->st = it->st;
+    ctx->notif_id = g_strdup(it->notif_id);
+    ctx->action_idx = idx;
+    it->idx++;
+    g_signal_connect_data(b, "clicked", G_CALLBACK(on_notif_action_clicked),
+                          ctx, notif_action_ctx_free, 0);
+    gtk_box_append(GTK_BOX(it->actions_box), b);
+    g_free(title);
+}
+
 static void add_notif_card_cb(const char *obj_json, gpointer user_data) {
     ShellState *st = (ShellState *)user_data;
     char *id = substrate_json_get_string(obj_json, "id");
     if (!id) return;
-    char *app = substrate_json_get_string(obj_json, "app");
+    char *app = substrate_json_get_string(obj_json, "pkg");
+    if (!app) app = substrate_json_get_string(obj_json, "app");
     char *title = substrate_json_get_string(obj_json, "title");
     char *text = substrate_json_get_string(obj_json, "text");
     if (!text) text = substrate_json_get_string(obj_json, "body");
-    gboolean has_reply = substrate_json_get_bool(obj_json, "remote_input", FALSE) ||
+    gboolean has_reply = substrate_json_get_bool(obj_json, "has_remote_input", FALSE) ||
+                         substrate_json_get_bool(obj_json, "remote_input", FALSE) ||
                          substrate_json_get_bool(obj_json, "can_reply", FALSE);
 
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -648,7 +762,10 @@ static void add_notif_card_cb(const char *obj_json, gpointer user_data) {
     if (actions_arr && actions_arr[0] == '[') {
         GtkWidget *abox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         NotifButtonIter it = { .st = st, .notif_id = id, .actions_box = abox, .idx = 0 };
-        substrate_json_iter_array_strings(actions_arr, add_notif_action_btn_cb, &it);
+        substrate_json_iter_array_objects(actions_arr, add_notif_action_obj_cb, &it);
+        if (it.idx == 0) {
+            substrate_json_iter_array_strings(actions_arr, add_notif_action_btn_cb, &it);
+        }
         if (it.idx > 0) gtk_box_append(GTK_BOX(card), abox);
     }
     g_free(actions_arr);
@@ -915,13 +1032,32 @@ static void on_clipboard_text_read(GObject *source G_GNUC_UNUSED,
     g_free(txt);
 }
 
+static void on_wayland_clip_text_got(GObject *source, GAsyncResult *res, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    GError *err = NULL;
+    char *txt = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, &err);
+    g_clear_error(&err);
+    if (!txt) return;
+    if (g_strcmp0(st->last_clipboard_text, txt) != 0) {
+        g_free(st->last_clipboard_text);
+        st->last_clipboard_text = g_strdup(txt);
+        write_android_str(st, "/android/ui/clipboard/text", txt);
+    }
+    g_free(txt);
+}
+
+static void on_gdk_clipboard_changed(GdkClipboard *cb, gpointer ud) {
+    ShellState *st = (ShellState *)ud;
+    gdk_clipboard_read_text_async(cb, st->cancellable, on_wayland_clip_text_got, st);
+}
+
 static void on_system_event_line(const char *line, gpointer ud) {
     ShellState *st = (ShellState *)ud;
-    char *ev = substrate_json_get_string(line, "event");
+    char *ev = substrate_event_get_name(line);
     if (!ev) return;
 
     if (strcmp(ev, "VOLUME_CHANGED") == 0 || strcmp(ev, "VOLUME") == 0) {
-        gint64 val = substrate_json_get_int64(line, "value", -1);
+        gint64 val = substrate_event_get_int64(line, "value", -1);
         if (val >= 0) {
             st->updating_controls = TRUE;
             gtk_range_set_value(GTK_RANGE(st->volume_scale), (double)val);
@@ -931,7 +1067,7 @@ static void on_system_event_line(const char *line, gpointer ud) {
             show_osd_pill(st, "audio-volume-high-symbolic", lbl, (double)val / 100.0);
         }
     } else if (strcmp(ev, "BRIGHTNESS_CHANGED") == 0 || strcmp(ev, "BRIGHTNESS") == 0) {
-        gint64 val = substrate_json_get_int64(line, "value", -1);
+        gint64 val = substrate_event_get_int64(line, "value", -1);
         if (val >= 0) {
             st->updating_controls = TRUE;
             gtk_range_set_value(GTK_RANGE(st->brightness_scale), (double)val);
@@ -940,10 +1076,12 @@ static void on_system_event_line(const char *line, gpointer ud) {
             g_snprintf(lbl, sizeof(lbl), "Brightness %lld%%", (long long)((val * 100) / 255));
             show_osd_pill(st, "display-brightness-symbolic", lbl, (double)val / 255.0);
         }
-    } else if (strcmp(ev, "CUTOUT_CHANGED") == 0 || strcmp(ev, "DISPLAY_CHANGED") == 0) {
+    } else if (strcmp(ev, "CUTOUT_CHANGED") == 0 || strcmp(ev, "DISPLAY_CHANGED") == 0 ||
+               strcmp(ev, "EXTERNAL_DISPLAY") == 0) {
         substrate_read_async("/android/settings/display/cutout_mode", 1024,
                              st->cancellable, on_cutout_read, st);
-    } else if (strcmp(ev, "MEM_TRIM") == 0 || strcmp(ev, "SCREEN_ON") == 0) {
+    } else if (strcmp(ev, "MEM_TRIM") == 0 || strcmp(ev, "SCREEN_ON") == 0 ||
+               strcmp(ev, "UID2000_STATE") == 0) {
         refresh_killer_scopes(st);
         substrate_read_async("/android/hw/battery/info.json", 4096,
                              st->cancellable, on_battery_read, st);
@@ -959,15 +1097,16 @@ static void on_net_event_line(const char *line G_GNUC_UNUSED, gpointer ud) {
 
 static void on_telephony_event_line(const char *line, gpointer ud) {
     ShellState *st = (ShellState *)ud;
-    char *ev = substrate_json_get_string(line, "event");
+    char *ev = substrate_event_get_name(line);
     if (!ev) return;
 
     if (strcmp(ev, "RINGING") == 0) {
-        char *num = substrate_json_get_string(line, "number");
-        if (!num) num = substrate_json_get_string(line, "e164");
-        gint64 slot = substrate_json_get_int64(line, "slot", 1);
+        char *num = substrate_event_get_string(line, "number");
+        if (!num) num = substrate_event_get_string(line, "e164");
+        if (!num) num = substrate_event_get_string(line, "remote");
+        gint64 slot = substrate_event_get_int64(line, "slot", 1);
         g_free(st->incoming_call_id);
-        st->incoming_call_id = substrate_json_get_string(line, "call_id");
+        st->incoming_call_id = substrate_event_get_string(line, "call_id");
         char msg[160];
         g_snprintf(msg, sizeof(msg), "Incoming Call (SIM %lld): %s",
                    (long long)slot, num ? num : "Unknown");
@@ -1409,6 +1548,20 @@ static void on_activate(GtkApplication *app G_GNUC_UNUSED, gpointer ud) {
                          st->cancellable, on_wifi_state_read, st);
     substrate_read_async("/android/telephony/info.json", 4096,
                          st->cancellable, on_telephony_info_read, st);
+    substrate_read_async("/android/net/wifi/enabled", 16,
+                         st->cancellable, on_qs_wifi_en_read, st);
+    substrate_read_async("/android/net/cellular/enabled", 16,
+                         st->cancellable, on_qs_cell_en_read, st);
+    substrate_read_async("/android/bluetooth/enabled", 16,
+                         st->cancellable, on_qs_bt_en_read, st);
+    substrate_read_async("/android/ui/display/auto_brightness", 16,
+                         st->cancellable, on_qs_autobright_read, st);
+    substrate_read_async("/android/ui/audio/mute_mic", 16,
+                         st->cancellable, on_qs_mic_mute_read, st);
+    substrate_read_async("/android/ui/display/brightness", 32,
+                         st->cancellable, on_qs_brightness_read, st);
+    substrate_read_async("/android/ui/audio/volume_media", 32,
+                         st->cancellable, on_qs_volume_read, st);
     refresh_notifications(st);
 
     /* Passive FUSE_POLL JSONL streams */
@@ -1424,6 +1577,12 @@ static void on_activate(GtkApplication *app G_GNUC_UNUSED, gpointer ud) {
         "/android/ui/clipboard/events", on_clip_event_line, st, NULL);
     st->apk_events_w = substrate_watch_jsonl_stream(
         "/android/apk/events", on_apk_event_line, st, NULL);
+
+    GdkDisplay *disp = gdk_display_get_default();
+    if (disp) {
+        GdkClipboard *cb = gdk_display_get_clipboard(disp);
+        if (cb) g_signal_connect(cb, "changed", G_CALLBACK(on_gdk_clipboard_changed), st);
+    }
 }
 
 static void on_shutdown(GApplication *app G_GNUC_UNUSED, gpointer ud) {

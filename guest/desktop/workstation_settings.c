@@ -196,7 +196,8 @@ static void add_wifi_net_row(const char *obj_json, gpointer ud) {
     SettingsState *st = (SettingsState *)ud;
     char *ssid = substrate_json_get_string(obj_json, "ssid");
     if (!ssid || !ssid[0]) { g_free(ssid); return; }
-    gint64 rssi = substrate_json_get_int64(obj_json, "rssi", -60);
+    gint64 rssi = substrate_json_get_int64(obj_json, "level", -999);
+    if (rssi == -999) rssi = substrate_json_get_int64(obj_json, "rssi", -60);
     char sub[96];
     g_snprintf(sub, sizeof(sub), "Signal: %lld dBm", (long long)rssi);
     GtkWidget *row = adw_action_row_new();
@@ -315,14 +316,41 @@ static void on_ntp_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud
     g_free(txt);
 }
 
-static void on_ca_list_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
+static void ca_list_dir_thread(GTask *task,
+                               gpointer source_object G_GNUC_UNUSED,
+                               gpointer task_data G_GNUC_UNUSED,
+                               GCancellable *cancellable G_GNUC_UNUSED) {
+    GDir *d = g_dir_open("/android/settings/security/ca_certs", 0, NULL);
+    GString *arr = g_string_new("[");
+    gboolean first = TRUE;
+    if (d) {
+        const char *name;
+        while ((name = g_dir_read_name(d)) != NULL) {
+            char *esc = substrate_json_escape(name);
+            g_string_append_printf(arr, "%s\"%s\"", first ? "" : ",", esc);
+            g_free(esc);
+            first = FALSE;
+        }
+        g_dir_close(d);
+    }
+    g_string_append_c(arr, ']');
+    g_task_return_pointer(task, g_string_free(arr, FALSE), g_free);
+}
+
+static void on_ca_dir_listed(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
     SettingsState *st = (SettingsState *)ud;
     GError *err = NULL;
-    char *json = substrate_read_finish(res, NULL, &err);
+    char *json = (char *)g_task_propagate_pointer(G_TASK(res), &err);
     g_clear_error(&err);
     if (!json) return;
     gtk_label_set_text(GTK_LABEL(st->ca_list_lbl), json);
     g_free(json);
+}
+
+static void refresh_ca_certs_async(SettingsState *st) {
+    GTask *t = g_task_new(NULL, st->cancellable, on_ca_dir_listed, st);
+    g_task_run_in_thread(t, ca_list_dir_thread);
+    g_object_unref(t);
 }
 
 static void on_attest_read(GObject *s G_GNUC_UNUSED, GAsyncResult *res, gpointer ud) {
@@ -672,6 +700,12 @@ static void on_proxy_apply(GtkButton *b G_GNUC_UNUSED, gpointer ud) {
     g_free(json); g_free(eh); g_free(ep); g_free(eb);
 }
 
+static void on_ca_written_done(GObject *source, GAsyncResult *res, gpointer ud) {
+    SettingsState *st = (SettingsState *)ud;
+    on_write_done(source, res, st);
+    refresh_ca_certs_async(st);
+}
+
 static void on_ca_file_loaded(GObject *source, GAsyncResult *res, gpointer ud) {
     SettingsState *st = (SettingsState *)ud;
     GFile *f = G_FILE(source);
@@ -686,9 +720,7 @@ static void on_ca_file_loaded(GObject *source, GAsyncResult *res, gpointer ud) {
     char *base = g_file_get_basename(f);
     char *dest = g_strdup_printf("/android/settings/security/ca_certs/%s", base ? base : "custom.crt");
     substrate_write_create_async(dest, contents, (gssize)len, 0644,
-                                 st->cancellable, on_write_done, st);
-    substrate_read_async("/android/settings/security/ca_certs/", 8192,
-                         st->cancellable, on_ca_list_read, st);
+                                 st->cancellable, on_ca_written_done, st);
     g_free(dest);
     g_free(base);
     g_free(contents);
@@ -1532,8 +1564,7 @@ static void on_activate(GtkApplication *app, gpointer ud) {
                          st->cancellable, on_tz_read, st);
     substrate_read_async("/android/settings/datetime/ntp_server", 256,
                          st->cancellable, on_ntp_read, st);
-    substrate_read_async("/android/settings/security/ca_certs/", 8192,
-                         st->cancellable, on_ca_list_read, st);
+    refresh_ca_certs_async(st);
     substrate_read_async("/android/security/attestation.json", 8192,
                          st->cancellable, on_attest_read, st);
     substrate_read_async("/android/ui/display/info.json", 8192,

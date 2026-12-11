@@ -74,6 +74,10 @@ typedef struct {
     int cur_height;
     guint resize_timer_id;
     guint tick_id;
+    guint fb_poll_timer_id;
+    gboolean fb_poll_inflight;
+    int fb_width;
+    int fb_height;
     gint64 last_motion_us;
     gboolean pointer_down;
     gboolean frozen;
@@ -194,6 +198,80 @@ static void shm_map_thread(GTask *task,
     g_task_return_pointer(task, res, shm_open_res_free);
 }
 
+static void present_svdf_bytes(HostWinState *st, const uint8_t *buf, gsize sz) {
+    if (!buf || sz < 16) return;
+    const SubstrateVdShmHeader *hdr = (const SubstrateVdShmHeader *)buf;
+    uint32_t w = 0, h = 0, stride = 0, seq = 0, off = 0, fmt = 0;
+    if (hdr->magic == VD_SHM_MAGIC && sz >= sizeof(*hdr)) {
+        seq = hdr->seq;
+        if (seq == st->last_seq) return;
+        w = hdr->width;
+        h = hdr->height;
+        stride = hdr->stride ? hdr->stride : (w * 4U);
+        fmt = hdr->format;
+        off = hdr->data_offset ? hdr->data_offset : (uint32_t)sizeof(*hdr);
+    } else {
+        w = (uint32_t)(st->cur_width > 0 ? st->cur_width : st->req_width);
+        h = (uint32_t)(st->cur_height > 0 ? st->cur_height : st->req_height);
+        stride = w * 4U;
+        off = 0;
+        seq = st->last_seq + 1;
+    }
+
+    if (w == 0 || h == 0 || (gsize)off + (gsize)stride * (gsize)h > sz) {
+        return;
+    }
+
+    st->fb_width = (int)w;
+    st->fb_height = (int)h;
+    const uint8_t *px = buf + off;
+    GBytes *bytes = g_bytes_new(px, (gsize)stride * (gsize)h);
+    GdkMemoryFormat gfmt = (fmt == 1) ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_B8G8R8A8;
+    GdkTexture *tex = gdk_memory_texture_new((int)w, (int)h, gfmt, bytes, (gsize)stride);
+    g_bytes_unref(bytes);
+
+    if (tex) {
+        g_clear_object(&st->current_tex);
+        st->current_tex = tex;
+        st->last_seq = seq;
+        gtk_picture_set_paintable(GTK_PICTURE(st->picture), GDK_PAINTABLE(tex));
+        gtk_widget_queue_draw(st->viewport_area);
+    }
+}
+
+static void on_fb_fuse_read(GObject *source G_GNUC_UNUSED,
+                            GAsyncResult *res,
+                            gpointer ud) {
+    HostWinState *st = (HostWinState *)ud;
+    st->fb_poll_inflight = FALSE;
+    GError *err = NULL;
+    gsize len = 0;
+    char *raw = substrate_read_finish(res, &len, &err);
+    g_clear_error(&err);
+    if (!raw) return;
+    present_svdf_bytes(st, (const uint8_t *)raw, len);
+    g_free(raw);
+}
+
+static gboolean fb_poll_timer_cb(gpointer ud) {
+    HostWinState *st = (HostWinState *)ud;
+    if (st->closing || st->shm_map || !st->pkg_name) return G_SOURCE_REMOVE;
+    if (st->fb_poll_inflight) return G_SOURCE_CONTINUE;
+    st->fb_poll_inflight = TRUE;
+    char path[256];
+    g_snprintf(path, sizeof(path), "/android/apk/packages/%s/fb", st->pkg_name);
+    substrate_read_async(path, 16 * 1024 * 1024, st->cancellable, on_fb_fuse_read, st);
+    return G_SOURCE_CONTINUE;
+}
+
+static void start_fb_fuse_fallback(HostWinState *st) {
+    if (st->fb_poll_timer_id == 0 && !st->closing && !st->shm_map) {
+        st->fb_poll_timer_id = g_timeout_add(33, fb_poll_timer_cb, st);
+        gtk_label_set_text(GTK_LABEL(st->status_bar),
+                           "VirtualDisplay active (FUSE framebuffer stream)");
+    }
+}
+
 static void on_shm_mapped(GObject *source G_GNUC_UNUSED,
                           GAsyncResult *res,
                           gpointer ud) {
@@ -201,8 +279,15 @@ static void on_shm_mapped(GObject *source G_GNUC_UNUSED,
     GError *err = NULL;
     ShmOpenRes *r = (ShmOpenRes *)g_task_propagate_pointer(G_TASK(res), &err);
     g_clear_error(&err);
-    if (!r) return;
+    if (!r) {
+        start_fb_fuse_fallback(st);
+        return;
+    }
 
+    if (st->fb_poll_timer_id) {
+        g_source_remove(st->fb_poll_timer_id);
+        st->fb_poll_timer_id = 0;
+    }
     unmap_shm(st);
     st->shm_fd = r->fd;
     st->shm_map = r->map;
@@ -253,6 +338,8 @@ static gboolean vd_tick_cb(GtkWidget *widget G_GNUC_UNUSED,
         return G_SOURCE_CONTINUE;
     }
 
+    st->fb_width = (int)w;
+    st->fb_height = (int)h;
     const uint8_t *px = (const uint8_t *)st->shm_map + off;
     GBytes *bytes = g_bytes_new(px, (gsize)stride * (gsize)h);
     GdkMemoryFormat gfmt = (fmt == 1) ? GDK_MEMORY_R8G8B8A8 : GDK_MEMORY_B8G8R8A8;
@@ -316,6 +403,15 @@ static void send_apk_stdin_event(HostWinState *st, const char *json_line) {
     substrate_write_async(path, json_line, -1, st->cancellable, on_simple_write_done, st);
 }
 
+static void map_widget_to_vd(HostWinState *st, double wx, double wy, double *out_x, double *out_y) {
+    int vw = st->fb_width > 0 ? st->fb_width : st->req_width;
+    int vh = st->fb_height > 0 ? st->fb_height : st->req_height;
+    int cw = st->cur_width > 0 ? st->cur_width : vw;
+    int ch = st->cur_height > 0 ? st->cur_height : vh;
+    *out_x = (wx * (double)vw) / (double)cw;
+    *out_y = (wy * (double)vh) / (double)ch;
+}
+
 static void on_pointer_pressed(GtkGestureClick *g G_GNUC_UNUSED,
                                int n_press G_GNUC_UNUSED,
                                double x,
@@ -323,9 +419,11 @@ static void on_pointer_pressed(GtkGestureClick *g G_GNUC_UNUSED,
                                gpointer ud) {
     HostWinState *st = (HostWinState *)ud;
     st->pointer_down = TRUE;
+    double vx, vy;
+    map_widget_to_vd(st, x, y, &vx, &vy);
     char msg[128];
     g_snprintf(msg, sizeof(msg),
-               "{\"type\":\"touch\",\"action\":\"down\",\"x\":%.1f,\"y\":%.1f}\n", x, y);
+               "{\"type\":\"touch\",\"action\":\"down\",\"x\":%.1f,\"y\":%.1f}\n", vx, vy);
     send_apk_stdin_event(st, msg);
 }
 
@@ -336,9 +434,11 @@ static void on_pointer_released(GtkGestureClick *g G_GNUC_UNUSED,
                                 gpointer ud) {
     HostWinState *st = (HostWinState *)ud;
     st->pointer_down = FALSE;
+    double vx, vy;
+    map_widget_to_vd(st, x, y, &vx, &vy);
     char msg[128];
     g_snprintf(msg, sizeof(msg),
-               "{\"type\":\"touch\",\"action\":\"up\",\"x\":%.1f,\"y\":%.1f}\n", x, y);
+               "{\"type\":\"touch\",\"action\":\"up\",\"x\":%.1f,\"y\":%.1f}\n", vx, vy);
     send_apk_stdin_event(st, msg);
 }
 
@@ -351,9 +451,11 @@ static void on_pointer_motion(GtkEventControllerMotion *m G_GNUC_UNUSED,
     gint64 now = g_get_monotonic_time();
     if (now - st->last_motion_us < 16000) return; /* Coalesce to ~60 Hz */
     st->last_motion_us = now;
+    double vx, vy;
+    map_widget_to_vd(st, x, y, &vx, &vy);
     char msg[128];
     g_snprintf(msg, sizeof(msg),
-               "{\"type\":\"touch\",\"action\":\"move\",\"x\":%.1f,\"y\":%.1f}\n", x, y);
+               "{\"type\":\"touch\",\"action\":\"move\",\"x\":%.1f,\"y\":%.1f}\n", vx, vy);
     send_apk_stdin_event(st, msg);
 }
 
@@ -450,10 +552,7 @@ static void on_apk_start_done(GObject *source G_GNUC_UNUSED,
             attach_shm_async(st, -1, st->shm_path);
         } else {
             g_free(sp);
-            char status[128];
-            g_snprintf(status, sizeof(status), "Attached display session (%s)", reply);
-            g_strstrip(status);
-            gtk_label_set_text(GTK_LABEL(st->status_bar), status);
+            start_fb_fuse_fallback(st);
         }
     }
     g_free(mode);
@@ -472,6 +571,16 @@ static void on_apk_state_read(GObject *source G_GNUC_UNUSED,
         if (strcmp(state, "running_locktask") == 0) {
             switch_to_locktask_fallback(st, "Package is active in Android LockTask fullscreen");
             g_free(state);
+            return;
+        }
+        if (strcmp(state, "running_windowed") == 0) {
+            g_free(state);
+            if (st->shm_fd >= 0 || (st->shm_path && st->shm_path[0] != '\0')) {
+                attach_shm_async(st, st->shm_fd, st->shm_path);
+                st->shm_fd = -1;
+            } else {
+                start_fb_fuse_fallback(st);
+            }
             return;
         }
         g_free(state);
@@ -517,6 +626,17 @@ static void on_apk_info_read(GObject *source G_GNUC_UNUSED,
         g_free(lbl);
     }
 
+    if (!st->shm_path || st->shm_path[0] == '\0') {
+        char *sp = substrate_json_get_string(json, "shm_path");
+        if (sp && sp[0] != '\0') {
+            g_free(st->shm_path);
+            st->shm_path = sp;
+            attach_shm_async(st, -1, st->shm_path);
+        } else {
+            g_free(sp);
+        }
+    }
+
     if (substrate_json_get_bool(json, "flag_secure", FALSE)) {
         switch_to_locktask_fallback(st,
             "Package sets FLAG_SECURE; VirtualDisplay capture disallowed — handed off to LockTask");
@@ -536,17 +656,17 @@ static void on_apk_info_read(GObject *source G_GNUC_UNUSED,
 
 static void on_apk_event_line(const char *line, gpointer ud) {
     HostWinState *st = (HostWinState *)ud;
-    char *pkg = substrate_json_get_string(line, "pkg");
-    if (!pkg) pkg = substrate_json_get_string(line, "package");
+    char *pkg = substrate_event_get_string(line, "pkg");
+    if (!pkg) pkg = substrate_event_get_string(line, "package");
     if (pkg && st->pkg_name && strcmp(pkg, st->pkg_name) != 0) {
         g_free(pkg);
         return;
     }
 
-    char *ev = substrate_json_get_string(line, "event");
+    char *ev = substrate_event_get_name(line);
     if (ev) {
         if (strcmp(ev, "VDM_FALLBACK") == 0) {
-            char *reason = substrate_json_get_string(line, "reason");
+            char *reason = substrate_event_get_string(line, "reason");
             switch_to_locktask_fallback(st, reason ? reason :
                 "VirtualDisplay transitioned to Android LockTask fullscreen");
             g_free(reason);
@@ -812,6 +932,7 @@ static void on_shutdown(GApplication *app G_GNUC_UNUSED, gpointer ud) {
     if (st->stdout_w) substrate_jsonl_watcher_stop(st->stdout_w);
     if (st->stderr_w) substrate_jsonl_watcher_stop(st->stderr_w);
     if (st->resize_timer_id) g_source_remove(st->resize_timer_id);
+    if (st->fb_poll_timer_id) g_source_remove(st->fb_poll_timer_id);
     if (st->cancellable) {
         g_cancellable_cancel(st->cancellable);
         g_clear_object(&st->cancellable);
@@ -835,7 +956,7 @@ int main(int argc, char **argv) {
     st.cancellable = g_cancellable_new();
 
     st.app = adw_application_new("dev.substrate.apkhost",
-                                 G_APPLICATION_HANDLES_COMMAND_LINE);
+                                 G_APPLICATION_HANDLES_COMMAND_LINE | G_APPLICATION_NON_UNIQUE);
     g_signal_connect(st.app, "command-line", G_CALLBACK(on_command_line), &st);
     g_signal_connect(st.app, "shutdown", G_CALLBACK(on_shutdown), &st);
 

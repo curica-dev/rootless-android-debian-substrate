@@ -9,7 +9,7 @@
  *    KILL_FOCUSED, KILL_HEAVIEST, KILL_SCOPE, LIST_SCOPES, FOCUS,
  *    SCREEN_OFF, SCREEN_ON, APT_SYNC, PIVOT_SESSION, ENSURE_SCOPE
  *  - 1 Hz /run/substrate-fuse.hb watchdog (5s stall abort + <200ms android-bridge-fs respawn)
- *  - Dual-layer settings sync thread (/android/settings/* + CLOCK_BOOTTIME resync)
+ *  - Dual-layer settings sync thread (/android/settings/<key> + CLOCK_BOOTTIME resync)
  *  - 15-min flock(LOCK_SH|LOCK_NB) dpkg-safe 16 MB/s IO-PSI-aware BLAKE3-256 A/B sysdelta + fstrim
  */
 #define _GNU_SOURCE
@@ -34,10 +34,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/sysmacros.h>
 #include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -407,6 +409,8 @@ typedef struct {
     char last_hostname[128];
     char last_locale[128];
     char last_proxy_hash[65];
+    char last_ca_hash[65];
+    char last_dns_hash[65];
     uint64_t last_boottime_delta_ns;
 
     /* Test/runtime hooks */
@@ -656,7 +660,19 @@ static void substrate_init_cgroups_and_mglru(substrate_initd_t *st) {
     snprintf(path, sizeof(path), "%s/cpu.max", st->cg_batch);
     initd_write_str(path, "40000 100000");
     snprintf(path, sizeof(path), "%s/io.max", st->cg_batch);
-    initd_write_str(path, "254:0 rbps=16777216 wbps=16777216");
+    {
+        unsigned int maj = 254, min = 0;
+        struct stat psb;
+        if (stat(st->persist_root, &psb) == 0 && major(psb.st_dev) != 0) {
+            maj = major(psb.st_dev);
+            min = minor(psb.st_dev);
+        } else if (stat("/", &psb) == 0 && major(psb.st_dev) != 0) {
+            maj = major(psb.st_dev);
+            min = minor(psb.st_dev);
+        }
+        snprintf(buf, sizeof(buf), "%u:%u rbps=16777216 wbps=16777216", maj, min);
+        initd_write_str(path, buf);
+    }
 
     /* Multi-Gen LRU working-set protection */
     snprintf(path, sizeof(path), "%s/enabled", st->lru_root);
@@ -691,7 +707,7 @@ static int substrate_ensure_app_scope(const substrate_initd_t *st, const char *s
     initd_write_str(path, focused ? "400" : "100");
 
     snprintf(path, sizeof(path), "%s/cgroup.freeze", sdir);
-    if (access(path, F_OK) != 0) initd_write_str(path, "0");
+    if (focused || access(path, F_OK) != 0) initd_write_str(path, "0");
 
     if (attach_pid > 0) {
         snprintf(path, sizeof(path), "%s/cgroup.procs", sdir);
@@ -976,24 +992,29 @@ static int substrate_check_fuse_heartbeat(substrate_initd_t *st) {
  * ========================================================================= */
 
 static int substrate_pivot_session(substrate_initd_t *st) {
-    char slot_a[PATH_MAX], cur_link[PATH_MAX], home_dir[PATH_MAX], apt_dir[PATH_MAX];
+    char slot_a[PATH_MAX], cur_link[PATH_MAX], resolved_slot[PATH_MAX];
+    char home_dir[PATH_MAX], apt_dir[PATH_MAX], apt_partial[PATH_MAX];
     char sess_upper[PATH_MAX], sess_work[PATH_MAX];
     snprintf(slot_a, sizeof(slot_a), "%s/sysdelta.a", st->persist_root);
     snprintf(cur_link, sizeof(cur_link), "%s/sysdelta.current", st->persist_root);
     snprintf(home_dir, sizeof(home_dir), "%s/home", st->persist_root);
     snprintf(apt_dir, sizeof(apt_dir), "%s/apt-cache", st->persist_root);
+    snprintf(apt_partial, sizeof(apt_partial), "%s/archives/partial", apt_dir);
     snprintf(sess_upper, sizeof(sess_upper), "%s/session_upper", st->rw_root);
     snprintf(sess_work, sizeof(sess_work), "%s/session_work", st->rw_root);
 
     initd_mkdir_p(slot_a, 0755);
     initd_mkdir_p(home_dir, 0755);
-    initd_mkdir_p(apt_dir, 0755);
+    initd_mkdir_p(apt_partial, 0755);
     initd_mkdir_p(sess_upper, 0755);
     initd_mkdir_p(sess_work, 0755);
 
     struct stat sb;
     if (lstat(cur_link, &sb) != 0) {
         if (symlink("sysdelta.a", cur_link) != 0 && errno != EEXIST) return -errno;
+    }
+    if (realpath(cur_link, resolved_slot) == NULL) {
+        snprintf(resolved_slot, sizeof(resolved_slot), "%s", cur_link);
     }
 
     if (st->skip_mounts) {
@@ -1008,7 +1029,7 @@ static int substrate_pivot_session(substrate_initd_t *st) {
     char ovl_opts[PATH_MAX * 2];
     snprintf(ovl_opts, sizeof(ovl_opts),
              "lowerdir=%s:%s,upperdir=%s,workdir=%s,xino=on",
-             cur_link, st->ro_root, sess_upper, sess_work);
+             resolved_slot, st->ro_root, sess_upper, sess_work);
     if (mount("overlay", newroot, "overlay", MS_NOATIME, ovl_opts) != 0)
         return -errno;
 
@@ -1116,6 +1137,7 @@ static int substrate_process_control_cmd(substrate_initd_t *st, const char *raw_
             char fpath[PATH_MAX];
             snprintf(fpath, sizeof(fpath), "%s/cgroup.freeze", st->cg_batch);
             initd_write_str(fpath, "1");
+            (void)substrate_freeze_unfocused_scopes(st, 1);
         }
         if (!st->skip_mounts) sync();
         char dpath[PATH_MAX];
@@ -1139,8 +1161,21 @@ static int substrate_process_control_cmd(substrate_initd_t *st, const char *raw_
         return 0;
     } else if (strcmp(cmd, "PIVOT_SESSION") == 0) {
         int rc = substrate_pivot_session(st);
-        if (rc == 0) snprintf(reply, reply_cap, "OK\n");
-        else snprintf(reply, reply_cap, "ERR %d\n", rc);
+        if (rc == 0) {
+            if (!st->skip_mounts && access("/usr/bin/workstation-shell", X_OK) == 0) {
+                pid_t spid = fork();
+                if (spid == 0) {
+                    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+                    setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+                    char *const wargv[] = { "/usr/bin/workstation-shell", NULL };
+                    execv(wargv[0], wargv);
+                    _exit(127);
+                }
+            }
+            snprintf(reply, reply_cap, "OK\n");
+        } else {
+            snprintf(reply, reply_cap, "ERR %d\n", rc);
+        }
         return rc;
     }
 
@@ -1249,6 +1284,27 @@ static int copy_file_paced(const substrate_initd_t *st, const char *src, const c
     return 0;
 }
 
+static void rm_tree_recursive(const char *path) {
+    struct stat sb;
+    if (lstat(path, &sb) != 0) return;
+    if (!S_ISDIR(sb.st_mode)) {
+        (void)unlink(path);
+        return;
+    }
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char cp[PATH_MAX];
+            snprintf(cp, sizeof(cp), "%s/%s", path, de->d_name);
+            rm_tree_recursive(cp);
+        }
+        closedir(d);
+    }
+    (void)rmdir(path);
+}
+
 static int stage_tree_recursive(const substrate_initd_t *st, const char *src_root,
                                 const char *dst_root, const char *rel_prefix,
                                 FILE *mf, b3_hasher_t *tree_hash,
@@ -1268,7 +1324,17 @@ static int stage_tree_recursive(const substrate_initd_t *st, const char *src_roo
         struct stat sb;
         if (lstat(sp, &sb) != 0) continue;
 
+        if (S_ISCHR(sb.st_mode) && major(sb.st_rdev) == 0 && minor(sb.st_rdev) == 0) {
+            /* OverlayFS whiteout: delete shadowed file/directory from merged slot */
+            rm_tree_recursive(dp);
+            continue;
+        }
+
         if (S_ISDIR(sb.st_mode)) {
+            char opq[8] = {0};
+            if (lgetxattr(sp, "trusted.overlay.opaque", opq, sizeof(opq)) > 0 && opq[0] == 'y') {
+                rm_tree_recursive(dp);
+            }
             stage_tree_recursive(st, sp, dp, rp, mf, tree_hash, bytes_window, window_start_ms);
         } else if (S_ISLNK(sb.st_mode)) {
             char target[PATH_MAX];
@@ -1303,6 +1369,46 @@ static int stage_tree_recursive(const substrate_initd_t *st, const char *src_roo
     return 0;
 }
 
+static void hash_merged_slot_tree(const char *root, const char *rel_prefix,
+                                  FILE *mf, b3_hasher_t *tree_hash) {
+    DIR *d = opendir(root);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char p[PATH_MAX], rp[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/%s", root, de->d_name);
+        snprintf(rp, sizeof(rp), "%s/%s", rel_prefix, de->d_name);
+        struct stat sb;
+        if (lstat(p, &sb) != 0) continue;
+        if (S_ISDIR(sb.st_mode)) {
+            hash_merged_slot_tree(p, rp, mf, tree_hash);
+        } else if (S_ISLNK(sb.st_mode)) {
+            char target[PATH_MAX];
+            ssize_t ln = readlink(p, target, sizeof(target) - 1);
+            if (ln >= 0) {
+                uint8_t fh[32];
+                blake3_hash_bytes(target, (size_t)ln, fh);
+                char hx[65];
+                hex_encode_32(fh, hx);
+                if (mf) fprintf(mf, "L %s %s\n", hx, rp);
+                b3_hasher_update(tree_hash, rp, strlen(rp));
+                b3_hasher_update(tree_hash, fh, 32);
+            }
+        } else if (S_ISREG(sb.st_mode)) {
+            uint8_t fh[32];
+            if (blake3_hash_file(p, fh) == 0) {
+                char hx[65];
+                hex_encode_32(fh, hx);
+                if (mf) fprintf(mf, "F %s %llu %s\n", hx, (unsigned long long)sb.st_size, rp);
+                b3_hasher_update(tree_hash, rp, strlen(rp));
+                b3_hasher_update(tree_hash, fh, 32);
+            }
+        }
+    }
+    closedir(d);
+}
+
 static int substrate_run_sysdelta_sync(substrate_initd_t *st) {
     /* Step 1: Acquire non-blocking shared locks on both dpkg lock files */
     int lock_fds[2] = { -1, -1 };
@@ -1324,33 +1430,57 @@ static int substrate_run_sysdelta_sync(substrate_initd_t *st) {
 
     initd_mkdir_p(st->persist_root, 0755);
 
-    /* Determine inactive A/B target slot */
+    /* Determine inactive A/B target slot and active previous slot */
     char cur_link[PATH_MAX], link_target[256] = {0};
     snprintf(cur_link, sizeof(cur_link), "%s/sysdelta.current", st->persist_root);
     ssize_t rl = readlink(cur_link, link_target, sizeof(link_target) - 1);
     int use_b = (rl > 0 && strstr(link_target, "sysdelta.a") != NULL) ? 1 : 0;
     const char *slot_name = use_b ? "sysdelta.b" : "sysdelta.a";
+    const char *prev_name = use_b ? "sysdelta.a" : "sysdelta.b";
 
-    char slot_dir[PATH_MAX], sess_upper[PATH_MAX], mf_path[PATH_MAX];
+    char slot_dir[PATH_MAX], prev_dir[PATH_MAX], sess_upper[PATH_MAX], mf_path[PATH_MAX];
     snprintf(slot_dir, sizeof(slot_dir), "%s/%s", st->persist_root, slot_name);
+    snprintf(prev_dir, sizeof(prev_dir), "%s/%s", st->persist_root, prev_name);
     snprintf(sess_upper, sizeof(sess_upper), "%s/session_upper", st->rw_root);
     snprintf(mf_path, sizeof(mf_path), "%s/.sysdelta.manifest.blake3", slot_dir);
 
+    /* Reset inactive slot and clone previous active slot state first so prior layers never vanish */
+    rm_tree_recursive(slot_dir);
     initd_mkdir_p(slot_dir, 0755);
-    FILE *mf = fopen(mf_path, "we");
-    b3_hasher_t tree_hash;
-    b3_hasher_init(&tree_hash);
 
     uint64_t bytes_window = 0;
     uint64_t window_start = initd_now_mono_ms();
     static const char *subdirs[3] = { "usr", "etc", "var" };
+    struct stat psb;
+    if (stat(prev_dir, &psb) == 0 && S_ISDIR(psb.st_mode)) {
+        for (int i = 0; i < 3; i++) {
+            char prev_sub[PATH_MAX], dst_sub[PATH_MAX], rel[32];
+            snprintf(prev_sub, sizeof(prev_sub), "%s/%s", prev_dir, subdirs[i]);
+            snprintf(dst_sub, sizeof(dst_sub), "%s/%s", slot_dir, subdirs[i]);
+            snprintf(rel, sizeof(rel), "/%s", subdirs[i]);
+            (void)stage_tree_recursive(st, prev_sub, dst_sub, rel, NULL, NULL,
+                                       &bytes_window, &window_start);
+        }
+    }
+
+    /* Overlay session_upper delta (including whiteouts & opaque directories) onto inactive slot */
     for (int i = 0; i < 3; i++) {
         char src_sub[PATH_MAX], dst_sub[PATH_MAX], rel[32];
         snprintf(src_sub, sizeof(src_sub), "%s/%s", sess_upper, subdirs[i]);
         snprintf(dst_sub, sizeof(dst_sub), "%s/%s", slot_dir, subdirs[i]);
         snprintf(rel, sizeof(rel), "/%s", subdirs[i]);
-        (void)stage_tree_recursive(st, src_sub, dst_sub, rel, mf, &tree_hash,
+        (void)stage_tree_recursive(st, src_sub, dst_sub, rel, NULL, NULL,
                                    &bytes_window, &window_start);
+    }
+
+    FILE *mf = fopen(mf_path, "we");
+    b3_hasher_t tree_hash;
+    b3_hasher_init(&tree_hash);
+    for (int i = 0; i < 3; i++) {
+        char dst_sub[PATH_MAX], rel[32];
+        snprintf(dst_sub, sizeof(dst_sub), "%s/%s", slot_dir, subdirs[i]);
+        snprintf(rel, sizeof(rel), "/%s", subdirs[i]);
+        hash_merged_slot_tree(dst_sub, rel, mf, &tree_hash);
     }
 
     uint8_t root_digest[32];
@@ -1468,22 +1598,43 @@ static int json_extract_int(const char *json, const char *key, int *out) {
     return 0;
 }
 
-static void substrate_sync_settings_once(substrate_initd_t *st) {
-    char p[PATH_MAX], buf[2048];
+static void initd_run_cmd_quiet(const char *const argv[]) {
+    if (!argv || !argv[0] || access(argv[0], X_OK) != 0) return;
+    pid_t p = fork();
+    if (p == 0) {
+        int dn = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    if (p > 0) (void)waitpid(p, NULL, 0);
+}
 
-    /* 1. Hostname */
+static void substrate_sync_settings_once(substrate_initd_t *st) {
+    char p[PATH_MAX], buf[4096];
+
+    /* 1. Hostname + /etc/hosts */
     snprintf(p, sizeof(p), "%s/settings/hostname", st->android_root);
     if (initd_read_file(p, buf, sizeof(buf)) > 0) {
         buf[strcspn(buf, "\r\n \t")] = '\0';
         if (buf[0] != '\0' && strcmp(buf, st->last_hostname) != 0) {
             snprintf(st->last_hostname, sizeof(st->last_hostname), "%s", buf);
             if (!st->skip_mounts) (void)sethostname(buf, strlen(buf));
-            char hp[PATH_MAX];
+            char hp[PATH_MAX], hostsp[PATH_MAX];
             snprintf(hp, sizeof(hp), "%s/hostname", st->etc_dir);
-            char hline[160];
+            snprintf(hostsp, sizeof(hostsp), "%s/hosts", st->etc_dir);
+            char hline[160], hosts_txt[384];
             snprintf(hline, sizeof(hline), "%s\n", buf);
+            snprintf(hosts_txt, sizeof(hosts_txt),
+                     "127.0.0.1 localhost\n127.0.1.1 %s\n::1 localhost ip6-localhost\n", buf);
             initd_mkdir_p(st->etc_dir, 0755);
             (void)initd_write_str(hp, hline);
+            (void)initd_write_str(hostsp, hosts_txt);
             st->settings_seq++;
         }
     }
@@ -1509,17 +1660,26 @@ static void substrate_sync_settings_once(substrate_initd_t *st) {
         }
     }
 
-    /* 3. Locale & XKB */
+    /* 3. Locale (LANG + lc.*), localedef & XKB */
     snprintf(p, sizeof(p), "%s/settings/locale.json", st->android_root);
     if (initd_read_file(p, buf, sizeof(buf)) > 0) {
-        char lang[64] = {0}, xkb[32] = {0}, var[32] = {0};
+        char lang[64] = {0}, lctime[64] = {0}, lcnum[64] = {0}, xkb[32] = {0}, var[32] = {0};
         if (json_extract_str(buf, "lang", lang, sizeof(lang)) == 0 &&
             lang[0] && strcmp(lang, st->last_locale) != 0) {
             snprintf(st->last_locale, sizeof(st->last_locale), "%s", lang);
-            char lcp[PATH_MAX], lline[128];
+            (void)json_extract_str(buf, "time", lctime, sizeof(lctime));
+            (void)json_extract_str(buf, "numeric", lcnum, sizeof(lcnum));
+            char lcp[PATH_MAX], lline[512];
             snprintf(lcp, sizeof(lcp), "%s/locale.conf", st->etc_dir);
-            snprintf(lline, sizeof(lline), "LANG=%s\n", lang);
+            snprintf(lline, sizeof(lline), "LANG=%s\n%s%s%s%s%s%s",
+                     lang,
+                     lctime[0] ? "LC_TIME=" : "", lctime, lctime[0] ? "\n" : "",
+                     lcnum[0] ? "LC_NUMERIC=" : "", lcnum, lcnum[0] ? "\n" : "");
             (void)initd_write_str(lcp, lline);
+            if (!st->skip_mounts && access("/usr/sbin/locale-gen", X_OK) == 0) {
+                const char *lg[] = { "/usr/sbin/locale-gen", lang, NULL };
+                initd_run_cmd_quiet(lg);
+            }
             if (json_extract_str(buf, "xkb_layout", xkb, sizeof(xkb)) == 0 && xkb[0]) {
                 (void)json_extract_str(buf, "xkb_variant", var, sizeof(var));
                 char kbdp[PATH_MAX], kbd[256];
@@ -1534,7 +1694,7 @@ static void substrate_sync_settings_once(substrate_initd_t *st) {
         }
     }
 
-    /* 4. Proxy */
+    /* 4. Proxy (apt + /etc/environment) */
     snprintf(p, sizeof(p), "%s/settings/network/proxy.json", st->android_root);
     if (initd_read_file(p, buf, sizeof(buf)) > 0) {
         uint8_t digest[32];
@@ -1549,25 +1709,93 @@ static void substrate_sync_settings_once(substrate_initd_t *st) {
             (void)json_extract_str(buf, "host", host, sizeof(host));
             (void)json_extract_int(buf, "port", &port);
 
-            char apt_dir[PATH_MAX], apt_px[PATH_MAX];
+            char apt_dir[PATH_MAX], apt_px[PATH_MAX], envp[PATH_MAX];
             snprintf(apt_dir, sizeof(apt_dir), "%s/apt/apt.conf.d", st->etc_dir);
             initd_mkdir_p(apt_dir, 0755);
             snprintf(apt_px, sizeof(apt_px), "%s/98-substrate-proxy", apt_dir);
+            snprintf(envp, sizeof(envp), "%s/environment", st->etc_dir);
             if (strcmp(mode, "manual") == 0 && host[0] && port > 0) {
-                char cfg[512];
+                char cfg[512], ecfg[512];
                 snprintf(cfg, sizeof(cfg),
                          "Acquire::http::Proxy \"http://%s:%d\";\n"
                          "Acquire::https::Proxy \"http://%s:%d\";\n",
                          host, port, host, port);
+                snprintf(ecfg, sizeof(ecfg),
+                         "http_proxy=http://%s:%d\nhttps_proxy=http://%s:%d\nno_proxy=127.0.0.1,localhost\n",
+                         host, port, host, port);
                 (void)initd_write_str(apt_px, cfg);
+                (void)initd_write_str(envp, ecfg);
             } else {
                 unlink(apt_px);
+                (void)initd_write_str(envp, "");
             }
             st->settings_seq++;
         }
     }
 
-    /* 5. Sync policy */
+    /* 5. CA Certificates sync -> /usr/local/share/ca-certificates/ + update-ca-certificates */
+    snprintf(p, sizeof(p), "%s/settings/security/ca_certs", st->android_root);
+    DIR *cad = opendir(p);
+    if (cad) {
+        b3_hasher_t cah;
+        b3_hasher_init(&cah);
+        struct dirent *de;
+        while ((de = readdir(cad)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            b3_hasher_update(&cah, de->d_name, strlen(de->d_name));
+            b3_hasher_update(&cah, "\0", 1);
+        }
+        closedir(cad);
+        uint8_t cd[32];
+        char chx[65];
+        b3_hasher_final(&cah, cd);
+        hex_encode_32(cd, chx);
+        if (strcmp(chx, st->last_ca_hash) != 0) {
+            snprintf(st->last_ca_hash, sizeof(st->last_ca_hash), "%s", chx);
+            if (!st->skip_mounts) {
+                char dst_ca_dir[PATH_MAX];
+                snprintf(dst_ca_dir, sizeof(dst_ca_dir), "/usr/local/share/ca-certificates/substrate");
+                rm_tree_recursive(dst_ca_dir);
+                initd_mkdir_p(dst_ca_dir, 0755);
+                cad = opendir(p);
+                if (cad) {
+                    uint64_t bw = 0, ws = initd_now_mono_ms();
+                    while ((de = readdir(cad)) != NULL) {
+                        if (de->d_name[0] == '.') continue;
+                        char sp[PATH_MAX], dp[PATH_MAX];
+                        snprintf(sp, sizeof(sp), "%s/%s", p, de->d_name);
+                        snprintf(dp, sizeof(dp), "%s/%s.crt", dst_ca_dir, de->d_name);
+                        (void)copy_file_paced(st, sp, dp, 0644, &bw, &ws);
+                    }
+                    closedir(cad);
+                }
+                const char *uc[] = { "/usr/sbin/update-ca-certificates", "--fresh", NULL };
+                initd_run_cmd_quiet(uc);
+            }
+            st->settings_seq++;
+        }
+    }
+
+    /* 6. Network DNS & Port Forwarding config sync */
+    snprintf(p, sizeof(p), "%s/net/dns.json", st->android_root);
+    if (initd_read_file(p, buf, sizeof(buf)) > 0) {
+        uint8_t dd[32];
+        char dhx[65];
+        blake3_hash_bytes(buf, strlen(buf), dd);
+        hex_encode_32(dd, dhx);
+        if (strcmp(dhx, st->last_dns_hash) != 0) {
+            snprintf(st->last_dns_hash, sizeof(st->last_dns_hash), "%s", dhx);
+            char mode[64] = {0};
+            (void)json_extract_str(buf, "mode", mode, sizeof(mode));
+            char rconf[PATH_MAX], dtxt[256];
+            snprintf(rconf, sizeof(rconf), "%s/substrate-dns.mode", st->etc_dir);
+            snprintf(dtxt, sizeof(dtxt), "%s\n", mode[0] ? mode : "parallel_dot");
+            (void)initd_write_str(rconf, dtxt);
+            st->settings_seq++;
+        }
+    }
+
+    /* 7. Sync policy */
     snprintf(p, sizeof(p), "%s/settings/storage/sync_policy.json", st->android_root);
     if (initd_read_file(p, buf, sizeof(buf)) > 0) {
         int interval_min = 0;
@@ -1578,7 +1806,7 @@ static void substrate_sync_settings_once(substrate_initd_t *st) {
             st->sync_manual_only = (strcmp(mode, "manual") == 0);
     }
 
-    /* 6. CLOCK_BOOTTIME vs CLOCK_MONOTONIC doze wake delta detection */
+    /* 8. CLOCK_BOOTTIME vs CLOCK_MONOTONIC doze wake delta detection */
     uint64_t bt = initd_now_boottime_ns();
     uint64_t mt = initd_now_mono_ms() * 1000000ULL;
     uint64_t delta = (bt > mt) ? (bt - mt) : 0ULL;
@@ -1672,6 +1900,45 @@ int main(void) {
 
     (void)substrate_spawn_fuse_daemon(&st);
     (void)initd_write_sysfs_str("/dev/console", "SUBSTRATE_STAGE=4\n");
+
+    initd_mkdir_p("/run/user/1000", 0700);
+    initd_mkdir_p("/run/dbus", 0755);
+    if (access("/usr/bin/dbus-daemon", X_OK) == 0) {
+        const char *db_argv[] = { "/usr/bin/dbus-daemon", "--system", "--fork", "--nopidfile", NULL };
+        initd_run_cmd_quiet(db_argv);
+    }
+    if (access("/usr/bin/pipewire", X_OK) == 0 && fork() == 0) {
+        setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+        char *const pw_argv[] = { "/usr/bin/pipewire", NULL };
+        execv(pw_argv[0], pw_argv);
+        _exit(127);
+    }
+    if (access("/usr/bin/wireplumber", X_OK) == 0 && fork() == 0) {
+        setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+        char *const wp_argv[] = { "/usr/bin/wireplumber", NULL };
+        execv(wp_argv[0], wp_argv);
+        _exit(127);
+    }
+    if (access("/usr/bin/phoc", X_OK) == 0) {
+        if (fork() == 0) {
+            setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+            setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+            char *const ph_argv[] = { "/usr/bin/phoc", "-C", "/etc/phosh/phoc.ini", NULL };
+            execv(ph_argv[0], ph_argv);
+            _exit(127);
+        }
+        for (int w = 0; w < 40 && access("/run/user/1000/wayland-0", F_OK) != 0; w++) {
+            struct timespec wts = { .tv_sec = 0, .tv_nsec = 50000000L };
+            nanosleep(&wts, NULL);
+        }
+    }
+    if (access("/usr/bin/debian-greeter", X_OK) == 0 && fork() == 0) {
+        setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+        setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+        char *const gr_argv[] = { "/usr/bin/debian-greeter", NULL };
+        execv(gr_argv[0], gr_argv);
+        _exit(127);
+    }
 
     pthread_t th_settings, th_sync;
     pthread_create(&th_settings, NULL, substrate_settings_thread, &st);

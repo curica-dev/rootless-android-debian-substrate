@@ -65,6 +65,10 @@ public final class ApkStdioMux {
         volatile int height = 1920;
         volatile int dpi = 420;
         volatile int targetPid = -1;
+        volatile boolean flagSecure = false;
+        volatile String shmPath = "";
+        volatile int frameSeq = 0;
+        volatile byte[] latestSvdf = new byte[0];
         VirtualDisplay virtualDisplay;
         ImageReader imageReader;
         final ByteRingBuffer stdoutRing = new ByteRingBuffer(RING_CAPACITY);
@@ -113,9 +117,14 @@ public final class ApkStdioMux {
     private final Context appCtx;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, HostedApkSession> sessions = new ConcurrentHashMap<>();
+    private final android.os.HandlerThread imageHandlerThread;
+    private final android.os.Handler imageHandler;
 
     private ApkStdioMux(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
+        this.imageHandlerThread = new android.os.HandlerThread("SubstrateVdFrames");
+        this.imageHandlerThread.start();
+        this.imageHandler = new android.os.Handler(this.imageHandlerThread.getLooper());
     }
 
     public static ApkStdioMux getInstance(Context ctx) {
@@ -168,11 +177,16 @@ public final class ApkStdioMux {
             long vcode = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
                     ? pi.getLongVersionCode()
                     : pi.versionCode;
+            HostedApkSession s = sessions.get(pkg);
             JSONObject o = new JSONObject();
             o.put("pkg", pkg);
             o.put("label", pm.getApplicationLabel(ai).toString());
             o.put("versionCode", vcode);
-            o.put("flag_secure", false);
+            o.put("flag_secure", s != null && s.flagSecure);
+            o.put("tier", ResourceGovernor.getInstance(appCtx).getPackageTier(pkg));
+            if (s != null && !s.shmPath.isEmpty()) {
+                o.put("shm_path", s.shmPath);
+            }
             JSONArray perms = new JSONArray();
             if (pi.requestedPermissions != null) {
                 for (String p : pi.requestedPermissions) perms.put(p);
@@ -226,6 +240,13 @@ public final class ApkStdioMux {
             return -22;
         }
         if (!f.isFile() || !f.getName().endsWith(".apk")) return -22;
+        String parsedPkg = "";
+        try {
+            PackageInfo pi = appCtx.getPackageManager().getPackageArchiveInfo(f.getAbsolutePath(), 0);
+            if (pi != null && pi.packageName != null) {
+                parsedPkg = pi.packageName;
+            }
+        } catch (Throwable ignored) {}
         try {
             PackageInstaller installer = appCtx.getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
@@ -244,7 +265,10 @@ public final class ApkStdioMux {
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
                 session.commit(pi.getIntentSender());
             }
-            ControlBus.emitEvent("apk", "INSTALL", "{\"path\":\"" + f.getAbsolutePath() + "\"}");
+            JSONObject ev = new JSONObject();
+            ev.put("pkg", parsedPkg);
+            ev.put("path", f.getAbsolutePath());
+            ControlBus.emitEvent("apk", "INSTALL", ev.toString());
             return 0;
         } catch (Throwable t) {
             Log.e(TAG, "Silent install failed", t);
@@ -307,7 +331,7 @@ public final class ApkStdioMux {
             launch.putExtra("dev.substrate.debian.STDIN_MODE", "raw");
         }
 
-        boolean canTrustedVirtualDisplay = canUseTrustedVirtualDisplay(pkg);
+        boolean canTrustedVirtualDisplay = !s.flagSecure && canUseTrustedVirtualDisplay(pkg);
         if (canTrustedVirtualDisplay) {
             try {
                 DisplayManager dm = (DisplayManager) appCtx.getSystemService(Context.DISPLAY_SERVICE);
@@ -315,8 +339,19 @@ public final class ApkStdioMux {
                     if (s.virtualDisplay != null) s.virtualDisplay.release();
                     if (s.imageReader != null) s.imageReader.close();
 
+                    File vdDir = new File(SubstrateApp.getDeviceProtectedContext(appCtx).getFilesDir(), "runtime/vd");
+                    if (!vdDir.exists()) vdDir.mkdirs();
+                    File shmFile = new File(vdDir, pkg + ".shm");
+                    s.shmPath = shmFile.getAbsolutePath();
+
                     s.imageReader = ImageReader.newInstance(
                             s.width, s.height, PixelFormat.RGBA_8888, 2);
+                    s.imageReader.setOnImageAvailableListener(reader -> {
+                        try (android.media.Image img = reader.acquireLatestImage()) {
+                            if (img != null) writeSvdfFrame(s, shmFile, img);
+                        } catch (Throwable ignored) {}
+                    }, imageHandler);
+
                     int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
                             | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
@@ -333,7 +368,12 @@ public final class ApkStdioMux {
                     appCtx.startActivity(launch, opts.toBundle());
                     s.state = "running_windowed";
                     attachStdioReader(s);
-                    return Integer.toString(s.displayId);
+                    return new JSONObject()
+                            .put("display_id", s.displayId)
+                            .put("mode", "windowed")
+                            .put("shm_path", s.shmPath)
+                            .put("flag_secure", s.flagSecure)
+                            .toString();
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "VirtualDisplay launch failed, falling back to LockTask: " + t.getMessage());
@@ -358,9 +398,66 @@ public final class ApkStdioMux {
         s.displayId = 0;
         s.state = "running_locktask";
         ControlBus.emitEvent("apk", "VDM_FALLBACK",
-                "{\"pkg\":\"" + pkg + "\",\"mode\":\"locktask\"}");
+                "{\"pkg\":\"" + pkg + "\",\"mode\":\"locktask\",\"reason\":\"VDM_FALLBACK\"}");
         attachStdioReader(s);
-        return "locktask:0";
+        return "{\"display_id\":0,\"mode\":\"locktask\",\"reason\":\"VDM_FALLBACK\",\"flag_secure\":"
+                + s.flagSecure + "}";
+    }
+
+    private void writeSvdfFrame(HostedApkSession s, File shmFile, android.media.Image img) {
+        android.media.Image.Plane[] planes = img.getPlanes();
+        if (planes == null || planes.length == 0) return;
+        int w = img.getWidth();
+        int h = img.getHeight();
+        int stride = w * 4;
+        int hdrSize = 64;
+        int total = hdrSize + stride * h;
+        byte[] frame = new byte[total];
+        java.nio.ByteBuffer hdr = java.nio.ByteBuffer.wrap(frame, 0, hdrSize)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int seq = ++s.frameSeq;
+        hdr.putInt(0x53564446); // "SVDF"
+        hdr.putInt(1);          // version
+        hdr.putInt(w);
+        hdr.putInt(h);
+        hdr.putInt(stride);
+        hdr.putInt(1);          // RGBA8888
+        hdr.putInt(seq);
+        hdr.putInt(hdrSize);
+
+        java.nio.ByteBuffer src = planes[0].getBuffer();
+        int rowStride = planes[0].getRowStride();
+        int pxStride = planes[0].getPixelStride();
+        if (pxStride == 4 && rowStride == stride) {
+            src.get(frame, hdrSize, stride * h);
+        } else {
+            for (int y = 0; y < h; y++) {
+                src.position(y * rowStride);
+                if (pxStride == 4) {
+                    src.get(frame, hdrSize + y * stride, stride);
+                } else {
+                    for (int x = 0; x < w; x++) {
+                        int base = y * rowStride + x * pxStride;
+                        int dst = hdrSize + y * stride + x * 4;
+                        frame[dst] = src.get(base);
+                        frame[dst + 1] = src.get(base + 1);
+                        frame[dst + 2] = src.get(base + 2);
+                        frame[dst + 3] = src.get(base + 3);
+                    }
+                }
+            }
+        }
+        s.latestSvdf = frame;
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(shmFile, "rw")) {
+            raf.setLength(total);
+            raf.write(frame);
+        } catch (Throwable ignored) {}
+    }
+
+    public byte[] getPackageFramebufferSvdf(String pkg) {
+        HostedApkSession s = sessions.get(pkg);
+        if (s == null) return new byte[0];
+        return s.latestSvdf != null ? s.latestSvdf : new byte[0];
     }
 
     private boolean canUseTrustedVirtualDisplay(String pkg) {
@@ -400,6 +497,7 @@ public final class ApkStdioMux {
                 stopUid2000Logd(s.targetPid);
                 s.targetPid = -1;
             }
+            s.latestSvdf = new byte[0];
             s.state = "stopped";
         }
         ActivityManager am = (ActivityManager) appCtx.getSystemService(Context.ACTIVITY_SERVICE);
@@ -415,14 +513,33 @@ public final class ApkStdioMux {
         if (modeHint != null && !modeHint.isEmpty()) {
             s.stdinMode = modeHint;
         }
+        String text = new String(data, StandardCharsets.UTF_8).trim();
+        IBinder uid2k = ControlBus.getUid2000Binder();
+        if (text.startsWith("{") && s.displayId > 0 && uid2k != null) {
+            try {
+                JSONObject ev = new JSONObject(text);
+                String t = ev.optString("type", "");
+                if ("touch".equals(t) && "up".equals(ev.optString("action"))) {
+                    int x = (int) Math.round(ev.optDouble("x", 0.0));
+                    int y = (int) Math.round(ev.optDouble("y", 0.0));
+                    sendShellViaUid2000(uid2k, "input -d " + s.displayId + " tap " + x + " " + y);
+                    return 0;
+                } else if ("key".equals(t)) {
+                    int keycode = ev.optInt("keycode", 0);
+                    if (keycode > 0) {
+                        sendShellViaUid2000(uid2k, "input -d " + s.displayId + " keyevent " + keycode);
+                    }
+                    return 0;
+                }
+            } catch (Throwable ignored) {}
+        }
         if ("pipe".equals(s.stdinMode)) {
             ControlBus.writeStdinPipeData(pkg, data);
             return 0;
         } else if ("input".equals(s.stdinMode)) {
-            String text = new String(data, StandardCharsets.UTF_8);
-            IBinder uid2k = ControlBus.getUid2000Binder();
             if (uid2k != null) {
-                sendShellViaUid2000(uid2k, "input text \"" + text.replace("\"", "\\\"") + "\"");
+                String disp = (s.displayId > 0) ? ("-d " + s.displayId + " ") : "";
+                sendShellViaUid2000(uid2k, "input " + disp + "text \"" + text.replace("\"", "\\\"") + "\"");
                 return 0;
             }
             return -38;

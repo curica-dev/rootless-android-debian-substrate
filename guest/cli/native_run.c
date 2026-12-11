@@ -1,7 +1,7 @@
 /*
  * guest/cli/native_run.c — /usr/bin/native-run Bare-Metal aarch64 Execution CLI
  *
- * Bridges Linux guest invocations onto bare-metal host execution via /android/native/*:
+ * Bridges Linux guest invocations onto bare-metal host execution via /android/native:
  *  - Supports --cores=big|little|<hex_mask>, --policy=..., --cwd=..., --detached
  *  - Parses /android/native/topology.json for heterogeneous big.LITTLE cluster masks
  *  - Honors /android/native/policy (auto, tagged, manual, off) & user.exec_mode xattr
@@ -337,9 +337,10 @@ int main(int argc, char **argv) {
         if (g_nr_winch) {
             g_nr_winch = 0;
             if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
-                char cpath[PATH_MAX];
-                snprintf(cpath, sizeof(cpath), "%s/native/jobs/%s/cores", android_root, pid_buf);
-                (void)nr_write_str(cpath, core_mask);
+                char wpath[PATH_MAX], wbuf[64];
+                snprintf(wpath, sizeof(wpath), "%s/native/jobs/%s/winch", android_root, pid_buf);
+                snprintf(wbuf, sizeof(wbuf), "%u %u", (unsigned)ws.ws_col, (unsigned)ws.ws_row);
+                (void)nr_write_str(wpath, wbuf);
             }
         }
 
@@ -396,9 +397,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    int exit_rc = 0;
+    {
+        char p_stats[PATH_MAX], sbuf[512] = {0};
+        snprintf(p_stats, sizeof(p_stats), "%s/native/jobs/%s/stats.json", android_root, pid_buf);
+        if (nr_read_str(p_stats, sbuf, sizeof(sbuf)) > 0) {
+            const char *ec = strstr(sbuf, "\"exit_code\"");
+            if (ec) {
+                ec = strchr(ec + 11, ':');
+                if (ec) exit_rc = (int)strtol(ec + 1, NULL, 10);
+            }
+        }
+    }
+
     if (fd_in >= 0) close(fd_in);
     if (fd_out >= 0) close(fd_out);
     if (fd_err >= 0) close(fd_err);
-    return 0;
+    return exit_rc;
 }
 #endif /* SUBSTRATE_UNIT_TEST */

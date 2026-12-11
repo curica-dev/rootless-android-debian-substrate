@@ -362,8 +362,20 @@ public final class BootOrchestrator {
                 } else if (line.startsWith("SUBSTRATE_VCPU0_TID=")) {
                     try {
                         int tid = Integer.parseInt(line.substring("SUBSTRATE_VCPU0_TID=".length()).trim());
-                        ResourceGovernor.getInstance(appCtx).setUmlVcpu0Tid(tid);
+                        if (tid > 0) ResourceGovernor.getInstance(appCtx).setUmlVcpu0Tid(tid);
                     } catch (NumberFormatException ignored) {}
+                } else if (line.startsWith("SUBSTRATE_UML_KERNEL ")) {
+                    int tidPos = line.indexOf(" tid=");
+                    if (tidPos > 0) {
+                        try {
+                            String rem = line.substring(tidPos + 5).trim().split("\\s+")[0];
+                            int tid = Integer.parseInt(rem);
+                            if (tid > 0) ResourceGovernor.getInstance(appCtx).setUmlVcpu0Tid(tid);
+                        } catch (NumberFormatException ignored) {}
+                    }
+                    if (splashHandle != 0L) {
+                        emitSplashStage(-1, line);
+                    }
                 } else if (splashHandle != 0L) {
                     emitSplashStage(-1, line);
                 }
@@ -514,8 +526,10 @@ public final class BootOrchestrator {
             return "{\"rc\":-13,\"retry_after_sec\":" + remSec + "}";
         }
         if (greeterSecret == null || greeterSecret.length == 0 || salt32 == null || salt32.length != 32) {
-            recordBackoffFailure(backoffFile, failures + 1);
-            return "{\"rc\":-22}";
+            int nextFail = failures + 1;
+            recordBackoffFailure(backoffFile, nextFail);
+            long remSec = BACKOFF_SECONDS[Math.min(nextFail, BACKOFF_SECONDS.length - 1)];
+            return "{\"rc\":-22,\"retry_after_sec\":" + remSec + "}";
         }
         byte[] hmac = computeStrongboxHmac(LUKS_SEAL_ALIAS, salt32);
         if (hmac == null || hmac.length != 32) {
@@ -532,15 +546,37 @@ public final class BootOrchestrator {
         byte[] key64 = SubstrateApp.nativeUnsealLuks2MasterKey(greeterSecret, salt32, hmac, ramMb);
         Arrays.fill(hmac, (byte) 0);
         if (key64 == null || key64.length != 64) {
-            recordBackoffFailure(backoffFile, failures + 1);
-            return "{\"rc\":-13}";
+            int nextFail = failures + 1;
+            recordBackoffFailure(backoffFile, nextFail);
+            long remSec = BACKOFF_SECONDS[Math.min(nextFail, BACKOFF_SECONDS.length - 1)];
+            return "{\"rc\":-13,\"retry_after_sec\":" + remSec + "}";
         }
         String b64 = android.util.Base64.encodeToString(key64, android.util.Base64.NO_WRAP);
         Arrays.fill(key64, (byte) 0);
-        // Reset backoff counter upon successful key derivation and unlock USB data signaling
-        recordBackoffFailure(backoffFile, 0);
-        LauncherTakeover.setLockedUsbProtection(appCtx, DpmAdmin.getComponentName(appCtx), false);
+        // Backoff reset and USB unlock occur only after cryptsetup verification succeeds (verify_succeeded / power_ctl unlock).
         return "{\"rc\":0,\"key_b64\":\"" + b64 + "\"}";
+    }
+
+    public synchronized String recordLuksVerifyResult(boolean succeeded) {
+        File backoffFile = new File(deCtx.getFilesDir(), "luks_backoff.json");
+        if (succeeded) {
+            recordBackoffFailure(backoffFile, 0);
+            return "{\"rc\":0,\"retry_after_sec\":0}";
+        }
+        int failures = 0;
+        try {
+            if (backoffFile.isFile()) {
+                byte[] bRaw = readAllBytes(backoffFile, 4096);
+                if (bRaw != null) {
+                    JSONObject b = new JSONObject(new String(bRaw, StandardCharsets.UTF_8));
+                    failures = b.optInt("failures", 0);
+                }
+            }
+        } catch (Throwable ignored) {}
+        int nextFail = failures + 1;
+        recordBackoffFailure(backoffFile, nextFail);
+        int delaySec = BACKOFF_SECONDS[Math.min(nextFail, BACKOFF_SECONDS.length - 1)];
+        return "{\"rc\":-13,\"failures\":" + nextFail + ",\"retry_after_sec\":" + delaySec + "}";
     }
 
     private void recordBackoffFailure(File backoffFile, int failures) {

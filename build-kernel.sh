@@ -203,6 +203,8 @@ static void publish_vcpu0_tid(void) {
     long tid = syscall(__NR_gettid);
     g_uml_vcpu_tls[2] = (uint64_t)tid;
     g_uml_vcpu_id = 0U;
+    fprintf(stderr, "SUBSTRATE_VCPU0_TID=%ld\n", tid);
+    fflush(stderr);
     if (env_fd && *env_fd) {
         int fd = atoi(env_fd);
         if (fd >= 0) {

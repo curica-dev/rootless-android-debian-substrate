@@ -82,6 +82,10 @@ public class SurfaceInterceptor extends NotificationListenerService {
         private final ConcurrentHashMap<String, CapturedNotification> notifications = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, UsbDeviceConnection> claimedUsb = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<Integer, float[]> lastSensorValues = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Integer, SensorEventListener> activeSensorListeners = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<Integer, Long> lastSensorReadMs = new ConcurrentHashMap<>();
+        private final java.util.concurrent.ScheduledExecutorService sensorSweep =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
         private volatile BluetoothDevice pendingPairingDevice;
         private volatile int pendingPairingVariant = -1;
         private volatile int pendingPairingPasskey = -1;
@@ -543,6 +547,22 @@ public class SurfaceInterceptor extends NotificationListenerService {
             }
         }
 
+        public String listBtDevicesJson() {
+            JSONArray arr = new JSONArray();
+            BluetoothAdapter ba = getBtAdapter();
+            if (ba != null) {
+                try {
+                    Set<BluetoothDevice> bonded = ba.getBondedDevices();
+                    if (bonded != null) {
+                        for (BluetoothDevice d : bonded) {
+                            arr.put(d.getAddress());
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return arr.toString();
+        }
+
         public String getBtDeviceInfoJson(String mac) {
             BluetoothAdapter ba = getBtAdapter();
             if (ba == null) return null;
@@ -748,20 +768,44 @@ public class SurfaceInterceptor extends NotificationListenerService {
         }
 
         public String readSensorSample(int sensorType) {
-            float[] vals = lastSensorValues.get(sensorType);
-            if (vals == null) {
-                SensorManager sm = (SensorManager) appCtx.getSystemService(Context.SENSOR_SERVICE);
-                if (sm != null) {
-                    Sensor s = sm.getDefaultSensor(sensorType);
-                    if (s != null) {
-                        sm.registerListener(new SensorEventListener() {
-                            @Override public void onSensorChanged(SensorEvent event) {
-                                lastSensorValues.put(sensorType, event.values.clone());
+            long now = System.currentTimeMillis();
+            lastSensorReadMs.put(sensorType, now);
+            final SensorManager sm = (SensorManager) appCtx.getSystemService(Context.SENSOR_SERVICE);
+            if (sm != null && !activeSensorListeners.containsKey(sensorType)) {
+                Sensor s = sm.getDefaultSensor(sensorType);
+                if (s != null) {
+                    SensorEventListener listener = new SensorEventListener() {
+                        @Override public void onSensorChanged(SensorEvent event) {
+                            lastSensorValues.put(sensorType, event.values.clone());
+                            Long lastRead = lastSensorReadMs.get(sensorType);
+                            if (lastRead != null && System.currentTimeMillis() - lastRead > 5000L) {
+                                SensorEventListener removed = activeSensorListeners.remove(sensorType);
+                                if (removed != null) {
+                                    try { sm.unregisterListener(removed); } catch (Throwable ignored) {}
+                                }
                             }
-                            @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
-                        }, s, SensorManager.SENSOR_DELAY_UI);
+                        }
+                        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+                    };
+                    if (activeSensorListeners.putIfAbsent(sensorType, listener) == null) {
+                        if (sm.registerListener(listener, s, SensorManager.SENSOR_DELAY_UI)) {
+                            sensorSweep.schedule(() -> {
+                                Long lr = lastSensorReadMs.get(sensorType);
+                                if (lr != null && System.currentTimeMillis() - lr >= 5000L) {
+                                    SensorEventListener removed = activeSensorListeners.remove(sensorType);
+                                    if (removed != null) {
+                                        try { sm.unregisterListener(removed); } catch (Throwable ignored) {}
+                                    }
+                                }
+                            }, 5500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        } else {
+                            activeSensorListeners.remove(sensorType, listener);
+                        }
                     }
                 }
+            }
+            float[] vals = lastSensorValues.get(sensorType);
+            if (vals == null) {
                 return "[0,0,0]";
             }
             JSONArray a = new JSONArray();

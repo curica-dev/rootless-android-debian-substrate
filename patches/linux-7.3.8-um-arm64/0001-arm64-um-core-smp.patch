@@ -1188,7 +1188,7 @@ diff -Naur a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
  #include <kern_util.h>
  #include <um_malloc.h>
  #include <init.h>
-@@ -27,12 +32,43 @@
+@@ -27,12 +32,45 @@
  }
  
  static pthread_t cpu_threads[CONFIG_NR_CPUS];
@@ -1207,6 +1207,8 @@ diff -Naur a/arch/um/os-Linux/smp.c b/arch/um/os-Linux/smp.c
 +	char buf[32];
 +	int len;
 +
++	fprintf(stderr, "SUBSTRATE_VCPU0_TID=%d\n", tid);
++	fflush(stderr);
 +	if (!fd_env || !*fd_env)
 +		return;
 +	len = snprintf(buf, sizeof(buf), "%d\n", tid);

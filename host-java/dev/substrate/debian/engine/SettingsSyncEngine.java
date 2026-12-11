@@ -726,6 +726,10 @@ public final class SettingsSyncEngine {
         return arr.toString();
     }
 
+    public byte[] getCaCertBytes(String name) {
+        return installedCaCerts.get(name);
+    }
+
     public String getApnsJson() {
         return apnsJson;
     }

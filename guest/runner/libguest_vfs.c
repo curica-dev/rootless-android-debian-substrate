@@ -232,6 +232,18 @@ static gv_syscall_action_t gv_classify_syscall(long num, long a0, long a1, long 
             return (rc == 0) ? GV_SYS_SETRESUID_NOOP : GV_SYS_SETRESUID_BLOCKED;
         return GV_SYS_PASSTHROUGH;
     }
+    case SYS_setuid: {
+        int rc = 0, err = 0;
+        if (gv_check_setresuid_safe((uid_t)a0, (uid_t)a0, (uid_t)a0, cur_euid, &rc, &err))
+            return (rc == 0) ? GV_SYS_SETRESUID_NOOP : GV_SYS_SETRESUID_BLOCKED;
+        return GV_SYS_PASSTHROUGH;
+    }
+    case SYS_setreuid: {
+        int rc = 0, err = 0;
+        if (gv_check_setresuid_safe((uid_t)a0, (uid_t)a1, (uid_t)-1, cur_euid, &rc, &err))
+            return (rc == 0) ? GV_SYS_SETRESUID_NOOP : GV_SYS_SETRESUID_BLOCKED;
+        return GV_SYS_PASSTHROUGH;
+    }
     default:
         return GV_SYS_PASSTHROUGH;
     }
@@ -318,9 +330,12 @@ long syscall(long number, ...) {
         break;
     }
 
-    if (number == SYS_setresgid) {
+    if (number == SYS_setresgid || number == SYS_setgid || number == SYS_setregid) {
+        gid_t rg = (gid_t)a0;
+        gid_t eg = (number == SYS_setgid) ? (gid_t)a0 : (gid_t)a1;
+        gid_t sg = (number == SYS_setgid) ? (gid_t)a0 : ((number == SYS_setregid) ? (gid_t)-1 : (gid_t)a2);
         int rc = 0, err = 0;
-        if (gv_check_setresgid_safe((gid_t)a0, (gid_t)a1, (gid_t)a2, getegid(), &rc, &err)) {
+        if (gv_check_setresgid_safe(rg, eg, sg, getegid(), &rc, &err)) {
             if (rc < 0) errno = err;
             return rc;
         }
