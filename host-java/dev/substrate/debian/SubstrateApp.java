@@ -269,7 +269,12 @@ public class SubstrateApp extends Application {
         }
         for (File f : files) {
             if (f.isFile() && f.getName().endsWith(".so")) {
-                chmodReadOnly0444(f);
+                String name = f.getName();
+                if ("libuml_kernel.so".equals(name) || "libpasst.so".equals(name)) {
+                    chmodReadExec0555(f);
+                } else {
+                    chmodReadOnly0444(f);
+                }
             }
         }
     }
@@ -285,7 +290,25 @@ public class SubstrateApp extends Application {
         }
         try {
             soFile.setWritable(false, false);
+            soFile.setExecutable(false, false);
             soFile.setReadOnly();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void chmodReadExec0555(File binFile) {
+        if (binFile == null || !binFile.exists()) {
+            return;
+        }
+        try {
+            Os.chmod(binFile.getAbsolutePath(), 0555);
+        } catch (Throwable ignored) {
+            // System-owned nativeLibraryDir entries may return EPERM; still enforce Java File flags.
+        }
+        try {
+            binFile.setWritable(false, false);
+            binFile.setReadable(true, false);
+            binFile.setExecutable(true, false);
         } catch (Throwable ignored) {
         }
     }

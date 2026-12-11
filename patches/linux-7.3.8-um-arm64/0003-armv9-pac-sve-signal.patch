@@ -1,25 +1,40 @@
 diff -Naur a/arch/arm64/um/asm/elf.h b/arch/arm64/um/asm/elf.h
---- a/arch/arm64/um/asm/elf.h	2026-12-10 22:25:48.275832712 +0000
-+++ b/arch/arm64/um/asm/elf.h	2026-12-10 22:26:58.342802196 +0000
-@@ -29,7 +29,9 @@
+--- a/arch/arm64/um/asm/elf.h	2026-12-11 15:53:39.519605133 +0000
++++ b/arch/arm64/um/asm/elf.h	2026-12-11 15:22:31.909338084 +0000
+@@ -19,7 +19,7 @@
+ } while (0)
+ 
+ #define ELF_CORE_COPY_REGS(pr_reg, _regs) \
+-	memcpy((pr_reg), (_regs)->regs.gp, sizeof(elf_gregset_t))
++	memcpy((pr_reg), (_regs)->regs.gp, sizeof(elf_gregset_t));
+ 
+ typedef unsigned long elf_greg_t;
+ #define ELF_NGREG 34
+@@ -30,7 +30,11 @@
  #define ELF_ET_DYN_BASE (TASK_SIZE / 3 * 2)
  
  extern long elf_aux_hwcap;
 +extern long elf_aux_hwcap2;
++#undef ELF_HWCAP
  #define ELF_HWCAP (elf_aux_hwcap)
++#undef ELF_HWCAP2
 +#define ELF_HWCAP2 (elf_aux_hwcap2)
- extern char *elf_aux_platform;
- #define ELF_PLATFORM (elf_aux_platform ?: "aarch64")
- 
+ #define ARCH_HAS_SETUP_ADDITIONAL_PAGES 1
+ struct linux_binprm;
+ extern int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp);
 diff -Naur a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
---- a/arch/arm64/um/asm/processor.h	2026-12-10 22:25:48.275920480 +0000
-+++ b/arch/arm64/um/asm/processor.h	2026-12-10 22:26:58.343021788 +0000
-@@ -5,11 +5,22 @@
+--- a/arch/arm64/um/asm/processor.h	2026-12-11 15:53:38.763604237 +0000
++++ b/arch/arm64/um/asm/processor.h	2026-12-11 14:57:01.218346375 +0000
+@@ -1,20 +1,43 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ #ifndef __UM_ARM64_PROCESSOR_H
+ #define __UM_ARM64_PROCESSOR_H
++#if !defined(__ASSEMBLER__) && !defined(__ASSEMBLY__)
+ 
  #include <linux/time-internal.h>
  #include <sysdep/faultinfo.h>
- 
 +#include <asm/ptrace.h>
-+
+ 
  struct arch_thread {
  	unsigned long tp_value;
 +	unsigned int sve_vl;
@@ -27,6 +42,7 @@ diff -Naur a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
 +	struct user_pac_mask pac_mask;
 +	struct user_pac_address_keys paca_keys;
 +	struct user_pac_generic_keys pacg_keys;
++	struct faultinfo faultinfo;
  };
  
 -#define INIT_ARCH_THREAD { .tp_value = 0 }
@@ -35,22 +51,47 @@ diff -Naur a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
 +	.sve_vl = 0, \
 +	.pac_enabled_keys = 0, \
 +}
++
++#define STACKSLOTS_PER_LINE 4
++
++static inline void arch_flush_thread(struct arch_thread *thread)
++{
++	thread->tp_value = 0;
++}
  
  #define arch_copy_thread(src, dst) do { *(dst) = *(src); } while (0)
  
++#define current_sp() ({ void *sp; __asm__("mov %0, sp" : "=r" (sp)); sp; })
++#define current_bp() ({ unsigned long bp; __asm__("mov %0, x29" : "=r" (bp)); bp; })
++
+ #define KSTK_EIP(tsk) KSTK_REG(tsk, HOST_PC)
+ #define KSTK_ESP(tsk) KSTK_REG(tsk, HOST_SP)
++#define KSTK_EBP(tsk) KSTK_REG(tsk, HOST_BP)
+ 
+ #define ARCH_IS_STACKGROW(address) \
+ 	((address) + 65536 + 32 * sizeof(unsigned long) >= UPT_SP(&current->thread.regs.regs))
+@@ -33,3 +56,4 @@
+ #include <asm/processor-generic.h>
+ 
+ #endif
++#endif
 diff -Naur a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext.c
---- a/arch/arm64/um/os-Linux/mcontext.c	2026-12-10 22:25:48.278519100 +0000
-+++ b/arch/arm64/um/os-Linux/mcontext.c	2026-12-10 22:26:58.343552895 +0000
-@@ -3,9 +3,42 @@
+--- a/arch/arm64/um/os-Linux/mcontext.c	2026-12-11 15:53:39.519734767 +0000
++++ b/arch/arm64/um/os-Linux/mcontext.c	2026-12-11 15:27:15.004304024 +0000
+@@ -1,11 +1,45 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <errno.h>
++#include <stdint.h>
  #include <string.h>
  #include <sys/ucontext.h>
- #include <asm/sigcontext.h>
+-#include <asm/sigcontext.h>
++#include <asm/ptrace.h>
 +#include <elf_user.h>
  #include <sysdep/ptrace.h>
  #include <sysdep/mcontext.h>
  
 +static const struct _aarch64_ctx *find_ctx_record(const unsigned char *base,
-+						  size_t limit, __u32 magic)
++						  size_t limit, uint32_t magic)
 +{
 +	size_t off = 0;
 +
@@ -84,7 +125,7 @@ diff -Naur a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext
  void get_regs_from_mc(struct uml_pt_regs *regs, mcontext_t *mc)
  {
  	memcpy(regs->gp, mc->regs, sizeof(unsigned long) * 31);
-@@ -34,10 +67,32 @@
+@@ -34,11 +68,35 @@
  		   unsigned long *fp_size_out)
  {
  	mcontext_t *mc = (void *)&data->sigstack[data->mctx_offset];
@@ -92,7 +133,9 @@ diff -Naur a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext
 +	unsigned long fp_len = sizeof(struct user_fpsimd_state);
  
  	get_regs_from_mc(regs, mc);
-+	rec = find_ctx_record(mc->__reserved, sizeof(mc->__reserved), SVE_MAGIC);
+ 	regs->tp_value = data->arch_data.tls;
++	rec = find_ctx_record((const unsigned char *)mc->__reserved,
++			      sizeof(mc->__reserved), SVE_MAGIC);
 +	if (rec) {
 +		const struct sve_context *sc = (const struct sve_context *)rec;
 +		unsigned int vq = sve_vq_from_vl(sc->vl);
@@ -101,7 +144,8 @@ diff -Naur a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext
 +		if (sc->head.size >= SVE_SIG_CONTEXT_SIZE(vq))
 +			fp_len = SVE_PT_SIZE(vq, SVE_PT_REGS_SVE);
 +	} else {
-+		rec = find_ctx_record(mc->__reserved, sizeof(mc->__reserved), FPSIMD_MAGIC);
++		rec = find_ctx_record((const unsigned char *)mc->__reserved,
++				      sizeof(mc->__reserved), FPSIMD_MAGIC);
 +		if (rec && fp_size_out == NULL && host_fp_size >= sizeof(struct user_fpsimd_state)) {
 +			const struct fpsimd_context *fc = (const struct fpsimd_context *)rec;
 +			struct user_fpsimd_state *dst = (struct user_fpsimd_state *)regs->fp;
@@ -118,7 +162,7 @@ diff -Naur a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext
  	return 0;
  }
  
-@@ -45,11 +100,27 @@
+@@ -46,13 +104,29 @@
  		   int single_stepping)
  {
  	mcontext_t *mc = (void *)&data->sigstack[data->mctx_offset];
@@ -129,13 +173,15 @@ diff -Naur a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext
  			sizeof(data->sigstack) - sizeof(*mc))
  		return -EINVAL;
 +
-+	/* Strip stale PAC bits on PC if mask was probed by host */
 +	if (data->arch_data.pac_mask.insn_mask)
 +		regs->gp[HOST_PC] &= ~data->arch_data.pac_mask.insn_mask;
 +
  	get_mc_from_regs(regs, mc, single_stepping);
+ 	data->arch_data.tls = regs->tp_value;
+ 	data->arch_data.sync |= STUB_SYNC_TLS;
 +
-+	rec = find_ctx_record(mc->__reserved, sizeof(mc->__reserved), FPSIMD_MAGIC);
++	rec = find_ctx_record((const unsigned char *)mc->__reserved,
++			      sizeof(mc->__reserved), FPSIMD_MAGIC);
 +	if (rec) {
 +		struct fpsimd_context *fc = (struct fpsimd_context *)(uintptr_t)rec;
 +		const struct user_fpsimd_state *src = (const struct user_fpsimd_state *)regs->fp;
@@ -147,15 +193,16 @@ diff -Naur a/arch/arm64/um/os-Linux/mcontext.c b/arch/arm64/um/os-Linux/mcontext
  	return 0;
  }
 diff -Naur a/arch/arm64/um/os-Linux/registers.c b/arch/arm64/um/os-Linux/registers.c
---- a/arch/arm64/um/os-Linux/registers.c	2026-12-10 22:25:48.278434921 +0000
-+++ b/arch/arm64/um/os-Linux/registers.c	2026-12-10 22:26:58.343106573 +0000
-@@ -1,24 +1,28 @@
+--- a/arch/arm64/um/os-Linux/registers.c	2026-12-11 15:53:38.765369385 +0000
++++ b/arch/arm64/um/os-Linux/registers.c	2026-12-11 14:54:41.187895133 +0000
+@@ -1,24 +1,29 @@
  // SPDX-License-Identifier: GPL-2.0
  #include <errno.h>
  #include <stdlib.h>
 +#include <string.h>
  #include <sys/ptrace.h>
  #include <sys/uio.h>
++#include <sys/ucontext.h>
  #include <linux/elf.h>
 +#include <asm/hwcap.h>
  #include <asm/ptrace.h>
@@ -180,7 +227,7 @@ diff -Naur a/arch/arm64/um/os-Linux/registers.c b/arch/arm64/um/os-Linux/registe
  		return -errno;
  	return 0;
  }
-@@ -27,16 +31,82 @@
+@@ -27,16 +32,82 @@
  {
  	struct iovec iov = {
  		.iov_base = regs,
@@ -265,9 +312,31 @@ diff -Naur a/arch/arm64/um/os-Linux/registers.c b/arch/arm64/um/os-Linux/registe
  	host_fp_size = sizeof(struct user_fpsimd_state);
  	return 0;
  }
+@@ -44,6 +115,8 @@
+ unsigned long get_thread_reg(int reg, jmp_buf *buf)
+ {
+ 	switch (reg) {
++	case HOST_BP:
++		return buf[0]->__regs[10];
+ 	case HOST_PC:
+ 		return buf[0]->JB_IP;
+ 	case HOST_SP:
+diff -Naur a/arch/arm64/um/shared/sysdep/ptrace.h b/arch/arm64/um/shared/sysdep/ptrace.h
+--- a/arch/arm64/um/shared/sysdep/ptrace.h	2026-12-11 15:53:39.519328311 +0000
++++ b/arch/arm64/um/shared/sysdep/ptrace.h	2026-12-11 15:27:15.004573138 +0000
+@@ -44,4 +44,9 @@
+ 
+ #include <sysdep/archsetjmp.h>
+ extern unsigned long get_thread_reg(int reg, jmp_buf *buf);
++struct user_pac_address_keys;
++struct user_pac_generic_keys;
++struct user_pac_mask;
++extern int get_pac_registers(int pid, struct user_pac_address_keys *paca, struct user_pac_generic_keys *pacg, struct user_pac_mask *mask);
++extern int put_pac_registers(int pid, const struct user_pac_address_keys *paca, const struct user_pac_generic_keys *pacg);
+ #endif
 diff -Naur a/arch/arm64/um/shared/sysdep/stub-data.h b/arch/arm64/um/shared/sysdep/stub-data.h
---- a/arch/arm64/um/shared/sysdep/stub-data.h	2026-12-10 22:25:48.274463860 +0000
-+++ b/arch/arm64/um/shared/sysdep/stub-data.h	2026-12-10 22:26:58.342893171 +0000
+--- a/arch/arm64/um/shared/sysdep/stub-data.h	2026-12-11 15:53:38.766746284 +0000
++++ b/arch/arm64/um/shared/sysdep/stub-data.h	2026-12-11 14:48:13.548069928 +0000
 @@ -2,11 +2,19 @@
  #ifndef __ARCH_ARM64_STUB_DATA_H
  #define __ARCH_ARM64_STUB_DATA_H
@@ -290,8 +359,8 @@ diff -Naur a/arch/arm64/um/shared/sysdep/stub-data.h b/arch/arm64/um/shared/sysd
  
  #endif
 diff -Naur a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
---- a/arch/arm64/um/signal.c	2026-12-10 22:25:48.278340866 +0000
-+++ b/arch/arm64/um/signal.c	2026-12-10 22:26:58.343646293 +0000
+--- a/arch/arm64/um/signal.c	2026-12-11 15:53:39.519476534 +0000
++++ b/arch/arm64/um/signal.c	2026-12-11 15:22:31.909777099 +0000
 @@ -3,8 +3,11 @@
  #include <linux/kernel.h>
  #include <linux/syscalls.h>
@@ -405,7 +474,7 @@ diff -Naur a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
  	PT_REGS_SP(regs) = (unsigned long)frame;
  	regs->regs.gp[0] = ksig->sig;
  	regs->regs.gp[1] = (unsigned long)&frame->info;
-@@ -50,6 +121,7 @@
+@@ -52,6 +123,7 @@
  	unsigned long sp = PT_REGS_SP(&current->thread.regs);
  	struct rt_sigframe __user *frame = (struct rt_sigframe __user *)sp;
  	struct pt_regs *regs = &current->thread.regs;
@@ -413,7 +482,7 @@ diff -Naur a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
  	sigset_t set;
  	int err = 0;
  
-@@ -62,6 +134,15 @@
+@@ -64,6 +136,15 @@
  	err |= __get_user(PT_REGS_SP(regs), &frame->uc.uc_mcontext.sp);
  	err |= __get_user(PT_REGS_IP(regs), &frame->uc.uc_mcontext.pc);
  	err |= __get_user(UPT_PSTATE(&regs->regs), &frame->uc.uc_mcontext.pstate);
@@ -431,11 +500,11 @@ diff -Naur a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
  
 diff -Naur a/arch/um/include/shared/elf_user.h b/arch/um/include/shared/elf_user.h
 --- a/arch/um/include/shared/elf_user.h	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/include/shared/elf_user.h	2026-12-10 22:26:58.342193701 +0000
-@@ -11,6 +11,15 @@
- 
- #ifndef AT_SYSINFO
- #define AT_SYSINFO 32
++++ b/arch/um/include/shared/elf_user.h	2026-12-11 15:37:27.115584397 +0000
+@@ -15,5 +15,13 @@
+ #ifndef AT_SYSINFO_EHDR
+ #define AT_SYSINFO_EHDR 33
+ #endif
 +#ifndef AT_HWCAP2
 +#define AT_HWCAP2 26
 +#endif
@@ -444,13 +513,11 @@ diff -Naur a/arch/um/include/shared/elf_user.h b/arch/um/include/shared/elf_user
 +extern long elf_aux_hwcap2;
 +extern unsigned int host_sve_vl;
 +extern void uml_sanitize_hwcaps(void);
-+
+ 
  #endif
- #ifndef AT_SYSINFO_EHDR
- #define AT_SYSINFO_EHDR 33
 diff -Naur a/arch/um/os-Linux/elf_aux.c b/arch/um/os-Linux/elf_aux.c
 --- a/arch/um/os-Linux/elf_aux.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/os-Linux/elf_aux.c	2026-12-10 22:26:58.342649948 +0000
++++ b/arch/um/os-Linux/elf_aux.c	2026-12-11 14:48:13.548990662 +0000
 @@ -10,6 +10,8 @@
   */
  #include <elf.h>

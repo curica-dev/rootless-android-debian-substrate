@@ -1,6 +1,6 @@
 diff -Naur a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
 --- a/arch/um/drivers/ubd_kern.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/drivers/ubd_kern.c	2026-12-10 22:27:29.147647823 +0000
++++ b/arch/um/drivers/ubd_kern.c	2026-12-11 14:48:13.555585525 +0000
 @@ -62,6 +62,8 @@
  	unsigned long long offset;
  	int sectorsize;
@@ -166,8 +166,8 @@ diff -Naur a/arch/um/drivers/ubd_kern.c b/arch/um/drivers/ubd_kern.c
  		case REQ_OP_WRITE_ZEROES:
  			n = os_falloc_zeroes(req->fds[bit], off, len);
 diff -Naur a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
---- a/arch/um/include/shared/os.h	2026-12-10 22:25:48.272658382 +0000
-+++ b/arch/um/include/shared/os.h	2026-12-10 22:27:29.146943871 +0000
+--- a/arch/um/include/shared/os.h	2026-12-11 15:53:38.768482171 +0000
++++ b/arch/um/include/shared/os.h	2026-12-11 14:48:13.556195108 +0000
 @@ -71,6 +71,7 @@
  	unsigned int a : 1;	/* O_APPEND */
  	unsigned int e : 1;	/* O_EXCL */
@@ -201,8 +201,8 @@ diff -Naur a/arch/um/include/shared/os.h b/arch/um/include/shared/os.h
  extern int os_write_file(int fd, const void *buf, int count);
  extern int os_sync_file(int fd);
 diff -Naur a/arch/um/Kconfig b/arch/um/Kconfig
---- a/arch/um/Kconfig	2026-12-10 22:26:22.385012381 +0000
-+++ b/arch/um/Kconfig	2026-12-10 22:27:29.146587210 +0000
+--- a/arch/um/Kconfig	2026-12-11 15:53:41.150656323 +0000
++++ b/arch/um/Kconfig	2026-12-11 15:53:45.018234479 +0000
 @@ -45,6 +45,7 @@
  	select THREAD_INFO_IN_TASK
  	select SPARSE_IRQ
@@ -213,7 +213,7 @@ diff -Naur a/arch/um/Kconfig b/arch/um/Kconfig
  	bool
 diff -Naur a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
 --- a/arch/um/kernel/physmem.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/kernel/physmem.c	2026-12-10 22:27:29.148244850 +0000
++++ b/arch/um/kernel/physmem.c	2026-12-11 14:48:13.556813529 +0000
 @@ -6,7 +6,10 @@
  #include <linux/module.h>
  #include <linux/memblock.h>
@@ -285,7 +285,7 @@ diff -Naur a/arch/um/kernel/physmem.c b/arch/um/kernel/physmem.c
 +#endif
 diff -Naur a/arch/um/os-Linux/file.c b/arch/um/os-Linux/file.c
 --- a/arch/um/os-Linux/file.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/os-Linux/file.c	2026-12-10 22:27:29.147125743 +0000
++++ b/arch/um/os-Linux/file.c	2026-12-11 14:48:13.557119789 +0000
 @@ -184,6 +184,8 @@
  		f |= O_EXCL;
  	if (flags.a)
@@ -351,8 +351,8 @@ diff -Naur a/arch/um/os-Linux/file.c b/arch/um/os-Linux/file.c
  {
  	struct sockaddr_un sock;
 diff -Naur a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
---- a/arch/um/os-Linux/mem.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/os-Linux/mem.c	2026-12-10 22:27:29.147922049 +0000
+--- a/arch/um/os-Linux/mem.c	2026-12-11 15:53:39.519112056 +0000
++++ b/arch/um/os-Linux/mem.c	2026-12-11 15:22:31.909946930 +0000
 @@ -209,10 +209,21 @@
  	return fd;
  }
@@ -375,9 +375,29 @@ diff -Naur a/arch/um/os-Linux/mem.c b/arch/um/os-Linux/mem.c
  	fd = create_tmp_file(len);
  
  	err = os_set_exec_close(fd);
+@@ -223,10 +234,6 @@
+ 	return fd;
+ }
+ 
+-#ifndef MFD_CLOEXEC
+-#define MFD_CLOEXEC 0x0001U
+-#endif
+-
+ void __init check_tmpexec(void)
+ {
+ 	void *addr;
+diff -Naur a/include/linux/page_reporting.h b/include/linux/page_reporting.h
+--- a/include/linux/page_reporting.h	2026-12-06 00:19:17.000000000 +0000
++++ b/include/linux/page_reporting.h	2026-12-11 15:04:52.403159003 +0000
+@@ -29,4 +29,5 @@
+ /* Tear-down and bring-up for page reporting devices */
+ void page_reporting_unregister(struct page_reporting_dev_info *prdev);
+ int page_reporting_register(struct page_reporting_dev_info *prdev);
++void page_reporting_trigger_now(void);
+ #endif /*_LINUX_PAGE_REPORTING_H */
 diff -Naur a/mm/page_reporting.c b/mm/page_reporting.c
 --- a/mm/page_reporting.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/mm/page_reporting.c	2026-12-10 22:27:29.148100628 +0000
++++ b/mm/page_reporting.c	2026-12-11 14:48:13.557846047 +0000
 @@ -427,3 +427,17 @@
  	mutex_unlock(&page_reporting_mutex);
  }

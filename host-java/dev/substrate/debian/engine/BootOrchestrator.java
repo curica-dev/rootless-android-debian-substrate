@@ -294,7 +294,7 @@ public final class BootOrchestrator {
         if (!passtBin.isFile()) {
             return;
         }
-        SubstrateApp.chmodReadOnly0444(passtBin);
+        SubstrateApp.chmodReadExec0555(passtBin);
         File sock = new File(runtimeDir, "passt.sock");
         if (sock.exists()) sock.delete();
         try {
@@ -316,7 +316,7 @@ public final class BootOrchestrator {
             Log.i(TAG, "libuml_kernel.so not packaged yet; host services remain active");
             return;
         }
-        SubstrateApp.chmodReadOnly0444(umlBin);
+        SubstrateApp.chmodReadExec0555(umlBin);
 
         File sqsh = new File(runtimeDir, "base-debian.sqsh");
         File persist = new File(runtimeDir, "persist.img");
@@ -340,6 +340,8 @@ public final class BootOrchestrator {
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.environment().put("SUBSTRATE_CONTROL_SOCK", controlSock);
+            pb.environment().put("HOME", runtimeDir.getAbsolutePath());
+            pb.environment().put("TMPDIR", runtimeDir.getAbsolutePath());
             pb.redirectErrorStream(true);
             umlProcess = pb.start();
 

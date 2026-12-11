@@ -213,7 +213,6 @@ public final class SignApkHybrid {
             throw new IllegalArgumentException("Strict key isolation violated: legacy_k0 == hybrid_ec_k1");
         }
 
-        byte[] inputBytes;
         try (RandomAccessFile raf = new RandomAccessFile(inFile, "r")) {
             DataSource ds = DataSources.asDataSource(raf, 0, raf.length());
             ApkUtils.ZipSections zipSections = ApkUtils.findZipSections(ds);
@@ -352,15 +351,18 @@ public final class SignApkHybrid {
             File tmpOut = new File(outFile.getAbsolutePath() + ".tmp");
             try (FileOutputStream fos = new FileOutputStream(tmpOut)) {
                 DataSink sink = new DataSink() {
+                    private final byte[] chunk = new byte[65536];
                     @Override
                     public void consume(byte[] buf, int offset, int length) throws IOException {
                         fos.write(buf, offset, length);
                     }
                     @Override
                     public void consume(ByteBuffer buf) throws IOException {
-                        byte[] tmp = new byte[buf.remaining()];
-                        buf.get(tmp);
-                        fos.write(tmp);
+                        while (buf.hasRemaining()) {
+                            int n = Math.min(buf.remaining(), chunk.length);
+                            buf.get(chunk, 0, n);
+                            fos.write(chunk, 0, n);
+                        }
                     }
                 };
                 beforeCd.feed(0, beforeCd.size(), sink);

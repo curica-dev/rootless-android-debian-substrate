@@ -333,6 +333,180 @@ build_full() {
         (cd "$kbuild" && patch -p1 -F0 --batch < "$p")
     done
 
+    local wrap_dir="$OUT_DIR/toolchain-wrappers"
+    rm -rf "$wrap_dir"
+    mkdir -p "$wrap_dir"
+
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-cc"
+#!/usr/bin/env bash
+set -euo pipefail
+ZIG="$TC/bin/zig"
+is_S=0
+is_E=0
+has_vmlinux_a=0
+depfile=""
+args=("\$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+    a="\${args[\$i]}"
+    case "\$a" in
+        -S) is_S=1 ;;
+        -E) is_E=1 ;;
+        -Wp,-MD,*|-Wp,-MMD,*) depfile="\${a##*,}" ;;
+        vmlinux.a) has_vmlinux_a=1 ;;
+    esac
+done
+
+if [ "\$is_S" = "1" ]; then
+    clean=()
+    dep_args=()
+    skip_next=0
+    skip_out=0
+    for a in "\${args[@]}"; do
+        if [ "\$skip_next" = "1" ]; then
+            dep_args+=("\$a")
+            skip_next=0
+            continue
+        fi
+        if [ "\$skip_out" = "1" ]; then
+            clean+=("\$a")
+            skip_out=0
+            continue
+        fi
+        case "\$a" in
+            -c) continue ;;
+            -S) clean+=("\$a") ;;
+            -o) clean+=("\$a"); skip_out=1 ;;
+            -Wp,-MD,*|-Wp,-MMD,*) dep_args+=("\$a") ;;
+            -MD|-MMD) dep_args+=("\$a") ;;
+            -MF|-MT|-MQ) dep_args+=("\$a"); skip_next=1 ;;
+            *) clean+=("\$a"); dep_args+=("\$a") ;;
+        esac
+    done
+    if [ -n "\$depfile" ]; then
+        "\$ZIG" cc -target aarch64-linux-musl -E "\${dep_args[@]}" -Wno-unused-command-line-argument >/dev/null
+    fi
+    exec "\$ZIG" cc -target aarch64-linux-musl "\${clean[@]}" -Wno-unused-command-line-argument
+fi
+
+if [ "\$is_E" = "1" ]; then
+    exec "\$ZIG" cc -target aarch64-linux-musl "\$@" -Wno-unused-command-line-argument
+fi
+
+if [ "\$has_vmlinux_a" = "1" ]; then
+    if [ ! -f .tmp_vmlinux_iso.a ] || [ vmlinux.a -nt .tmp_vmlinux_iso.a ]; then
+        python3 - "\$ZIG" << 'PY'
+import os, shlex, shutil, subprocess, sys, tempfile
+zig = sys.argv[1]
+nm_cmd = shutil.which("llvm-nm") or shutil.which("nm")
+ar_list = subprocess.check_output(["ar", "t", "vmlinux.a"], text=True).splitlines()
+kern_objs, user_objs = [], []
+for rel in ar_list:
+    rel = rel.strip()
+    if not rel:
+        continue
+    full = rel if os.path.isabs(rel) else os.path.abspath(rel)
+    cmd_f = os.path.join(os.path.dirname(full), "." + os.path.basename(full) + ".cmd")
+    if os.path.exists(cmd_f) and "-D__UM_HOST__" in open(cmd_f).read():
+        user_objs.append(full)
+    else:
+        kern_objs.append(full)
+
+with tempfile.TemporaryDirectory() as td:
+    c = os.path.join(td, "d.c")
+    with open(c, "w") as f:
+        f.write("#include <stdio.h>\n#include <pthread.h>\nint main(void){printf(\"x\");return 0;}\n")
+    p = subprocess.run([zig, "cc", "-target", "aarch64-linux-musl", "-static", "-v", c, "-o", os.path.join(td, "d")],
+                       capture_output=True, text=True, check=True)
+    zig_syms = set()
+    for line in (p.stdout + p.stderr).splitlines():
+        for tok in shlex.split(line):
+            if tok.endswith(".a") and os.path.exists(tok):
+                out = subprocess.check_output([nm_cmd, "--defined-only", "-g", tok], text=True)
+                for l in out.splitlines():
+                    ps = l.split()
+                    if len(ps) >= 3:
+                        zig_syms.add(ps[-1])
+
+with open(".tmp_kern_objs.rsp", "w") as f:
+    for o in kern_objs:
+        f.write(o + "\n")
+with open(".tmp_user_objs.rsp", "w") as f:
+    for o in user_objs:
+        f.write(o + "\n")
+
+lld = shutil.which("ld.lld")
+lld_cmd = [lld] if lld else [zig, "ld.lld"]
+subprocess.run(lld_cmd + ["-r", "-o", ".tmp_kern_only.o", "@.tmp_kern_objs.rsp"], check=True)
+subprocess.run(lld_cmd + ["-r", "-o", ".tmp_user_only.o", "@.tmp_user_objs.rsp"], check=True)
+
+k_out = subprocess.check_output([nm_cmd, "--defined-only", "-g", ".tmp_kern_only.o"], text=True)
+k_syms = {l.split()[-1] for l in k_out.splitlines() if len(l.split()) >= 3}
+cols = sorted(k_syms & zig_syms)
+with open(".tmp_redef.syms", "w") as f:
+    for s in cols:
+        f.write(f"{s} kernel_{s}\n")
+
+oc = shutil.which("llvm-objcopy") or shutil.which("objcopy")
+oc_cmd = [oc] if oc else [zig, "objcopy"]
+subprocess.run(oc_cmd + ["--redefine-syms=.tmp_redef.syms", ".tmp_kern_only.o"], check=True)
+if os.path.exists(".tmp_vmlinux_iso.a"):
+    os.unlink(".tmp_vmlinux_iso.a")
+subprocess.run([zig, "ar", "rcs", ".tmp_vmlinux_iso.a", ".tmp_kern_only.o", ".tmp_user_only.o"], check=True)
+PY
+    fi
+fi
+
+clean_ld=()
+for a in "\${args[@]}"; do
+    case "\$a" in
+        -Wl,--strip-debug|--strip-debug) continue ;;
+        vmlinux.a) clean_ld+=(".tmp_vmlinux_iso.a") ;;
+        *) clean_ld+=("\$a") ;;
+    esac
+done
+exec "\$ZIG" cc -target aarch64-linux-musl "\${clean_ld[@]}"
+EOF
+
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-ar"
+#!/usr/bin/env bash
+exec "$TC/bin/zig" ar "\$@"
+EOF
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-ranlib"
+#!/usr/bin/env bash
+exec "$TC/bin/zig" ranlib "\$@"
+EOF
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-ld"
+#!/usr/bin/env bash
+if command -v ld.lld >/dev/null 2>&1; then exec ld.lld "\$@"; fi
+exec "$TC/bin/zig" ld.lld "\$@"
+EOF
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-objcopy"
+#!/usr/bin/env bash
+if command -v llvm-objcopy >/dev/null 2>&1; then exec llvm-objcopy "\$@"; fi
+exec "$TC/bin/zig" objcopy "\$@"
+EOF
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-objdump"
+#!/usr/bin/env bash
+if command -v llvm-objdump >/dev/null 2>&1; then exec llvm-objdump "\$@"; fi
+exec "$TC/bin/zig" objdump "\$@"
+EOF
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-nm"
+#!/usr/bin/env bash
+if command -v llvm-nm >/dev/null 2>&1; then exec llvm-nm "\$@"; fi
+exec nm "\$@"
+EOF
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-strip"
+#!/usr/bin/env bash
+if command -v llvm-strip >/dev/null 2>&1; then exec llvm-strip "\$@"; fi
+exec strip "\$@"
+EOF
+    cat << EOF > "$wrap_dir/aarch64-linux-musl-readelf"
+#!/usr/bin/env bash
+if command -v llvm-readelf >/dev/null 2>&1; then exec llvm-readelf "\$@"; fi
+exec readelf "\$@"
+EOF
+    chmod +x "$wrap_dir"/aarch64-linux-musl-*
+
     local cfg="$kbuild/.config"
     cat << 'EOF' > "$cfg"
 CONFIG_64BIT=y
@@ -343,55 +517,131 @@ CONFIG_UML_SUBARCH_SUPPORTS_SMP=y
 CONFIG_NR_CPUS=4
 CONFIG_UML_VCPU0_ADPF=y
 CONFIG_UML_SECCOMP=y
+CONFIG_STATIC_LINK=y
+# CONFIG_MODULES is not set
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_ZSTD=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
 CONFIG_PAGE_REPORTING=y
 CONFIG_HOSTFS=y
 CONFIG_BLK_DEV_UBD=y
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_MD=y
 CONFIG_BLK_DEV_DM=y
 CONFIG_DM_VERITY=y
 CONFIG_DM_CRYPT=y
+CONFIG_CRYPTO_SHA256=y
+CONFIG_CRYPTO_SHA512=y
+CONFIG_CRYPTO_AES=y
+CONFIG_CRYPTO_XTS=y
+CONFIG_CRYPTO_ADIANTUM=y
+CONFIG_CRYPTO_USER_API_HASH=y
+CONFIG_CRYPTO_USER_API_SKCIPHER=y
+CONFIG_SWAP=y
+CONFIG_ZSMALLOC=y
 CONFIG_ZRAM=y
 CONFIG_ZRAM_BACKEND_LZ4=y
 CONFIG_ZRAM_BACKEND_ZSTD=y
-CONFIG_OVERLAY_FS=y
+CONFIG_ZRAM_DEF_COMP_ZSTD=y
+CONFIG_EXT4_FS=y
 CONFIG_F2FS_FS=y
 CONFIG_SQUASHFS=y
 CONFIG_SQUASHFS_ZSTD=y
+CONFIG_SQUASHFS_XATTR=y
+CONFIG_OVERLAY_FS=y
 CONFIG_FUSE_FS=y
 CONFIG_FUSE_IO_URING=y
 CONFIG_FUSE_PASSTHROUGH=y
+CONFIG_IO_URING=y
+CONFIG_EPOLL=y
+CONFIG_EVENTFD=y
+CONFIG_SIGNALFD=y
+CONFIG_TIMERFD=y
+CONFIG_INOTIFY_USER=y
+CONFIG_MEMFD_CREATE=y
+CONFIG_FUTEX=y
+CONFIG_SHMEM=y
+CONFIG_SYSVIPC=y
+CONFIG_POSIX_MQUEUE=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
 CONFIG_CGROUPS=y
 CONFIG_MEMCG=y
 CONFIG_CGROUP_CPUACCT=y
 CONFIG_CGROUP_SCHED=y
 CONFIG_BLK_CGROUP=y
 CONFIG_CGROUP_FREEZER=y
+CONFIG_CGROUP_PIDS=y
+CONFIG_CPUSETS=y
 CONFIG_PSI=y
 CONFIG_LRU_GEN=y
 CONFIG_LRU_GEN_ENABLED=y
 CONFIG_TMPFS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
+CONFIG_TTY=y
+CONFIG_UNIX98_PTYS=y
+CONFIG_STDERR_CONSOLE=y
+CONFIG_CON_ZERO_CHAN="fd:0,fd:1"
+CONFIG_CON_CHAN="null"
+CONFIG_SSL_CHAN="pts"
+# CONFIG_XTERM_CHAN is not set
 CONFIG_NET=y
 CONFIG_UNIX=y
 CONFIG_INET=y
+CONFIG_IPV6=y
+CONFIG_NETDEVICES=y
+CONFIG_TUN=y
 CONFIG_VIRTIO_UML=y
+# CONFIG_SERIO is not set
+# CONFIG_INPUT_KEYBOARD is not set
+# CONFIG_INPUT_MOUSE is not set
+# CONFIG_HID_SUPPORT is not set
+# CONFIG_SOUND is not set
+# CONFIG_DRM is not set
+# CONFIG_USB_SUPPORT is not set
+# CONFIG_WIRELESS is not set
+# CONFIG_WLAN is not set
 EOF
 
-    local cross_cc="$TC/bin/zig cc -target aarch64-linux-gnu -fPIC"
-    local cross_ld="$TC/bin/zig ld.lld"
-    make -C "$kbuild" ARCH=um SUBARCH=arm64 olddefconfig \
-        CC="$cross_cc" LD="$cross_ld"
-    make -C "$kbuild" ARCH=um SUBARCH=arm64 -j"$(nproc)" linux \
-        CC="$cross_cc" LD="$cross_ld" \
-        KBUILD_LDFLAGS="-z now -z relro -z noexecstack -z max-page-size=16384 -z common-page-size=16384"
+    make -C "$kbuild" ARCH=um SUBARCH=arm64 \
+        HOSTCC=cc HOSTLD=ld \
+        CC="$wrap_dir/aarch64-linux-musl-cc" \
+        LD="$wrap_dir/aarch64-linux-musl-ld" \
+        AR="$wrap_dir/aarch64-linux-musl-ar" \
+        RANLIB="$wrap_dir/aarch64-linux-musl-ranlib" \
+        OBJCOPY="$wrap_dir/aarch64-linux-musl-objcopy" \
+        NM="$wrap_dir/aarch64-linux-musl-nm" \
+        STRIP="$wrap_dir/aarch64-linux-musl-strip" \
+        READELF="$wrap_dir/aarch64-linux-musl-readelf" \
+        OBJDUMP="$wrap_dir/aarch64-linux-musl-objdump" \
+        olddefconfig
+
+    make -C "$kbuild" ARCH=um SUBARCH=arm64 \
+        HOSTCC=cc HOSTLD=ld \
+        CC="$wrap_dir/aarch64-linux-musl-cc" \
+        LD="$wrap_dir/aarch64-linux-musl-ld" \
+        AR="$wrap_dir/aarch64-linux-musl-ar" \
+        RANLIB="$wrap_dir/aarch64-linux-musl-ranlib" \
+        OBJCOPY="$wrap_dir/aarch64-linux-musl-objcopy" \
+        NM="$wrap_dir/aarch64-linux-musl-nm" \
+        STRIP="$wrap_dir/aarch64-linux-musl-strip" \
+        READELF="$wrap_dir/aarch64-linux-musl-readelf" \
+        OBJDUMP="$wrap_dir/aarch64-linux-musl-objdump" \
+        -j"$(nproc)" linux
 
     cp -f "$kbuild/linux" "$OUT_DIR/libuml_kernel.so"
+    "$wrap_dir/aarch64-linux-musl-strip" --strip-debug "$OUT_DIR/libuml_kernel.so"
+    chmod 0755 "$OUT_DIR/libuml_kernel.so"
     if [ -f "$ROOT_DIR/tools/verify_elf_tls64.py" ]; then
         python3 "$ROOT_DIR/tools/verify_elf_tls64.py" "$OUT_DIR/libuml_kernel.so"
     fi
-    echo "[build-kernel] Full UML kernel built at $OUT_DIR/libuml_kernel.so"
+    echo "[build-kernel] Full UML kernel built at $OUT_DIR/libuml_kernel.so ($(du -h "$OUT_DIR/libuml_kernel.so" | cut -f1))"
 }
 
 case "$MODE" in

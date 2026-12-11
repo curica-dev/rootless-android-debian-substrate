@@ -1,6 +1,6 @@
 diff -Naur a/arch/um/include/shared/skas/skas.h b/arch/um/include/shared/skas/skas.h
 --- a/arch/um/include/shared/skas/skas.h	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/include/shared/skas/skas.h	2026-12-10 22:26:22.385482520 +0000
++++ b/arch/um/include/shared/skas/skas.h	2026-12-11 15:53:41.150211396 +0000
 @@ -10,6 +10,15 @@
  
  extern int using_seccomp;
@@ -18,8 +18,8 @@ diff -Naur a/arch/um/include/shared/skas/skas.h b/arch/um/include/shared/skas/sk
  extern void handle_syscall(struct uml_pt_regs *regs);
  extern unsigned long current_stub_stack(void);
 diff -Naur a/arch/um/Kconfig b/arch/um/Kconfig
---- a/arch/um/Kconfig	2026-12-10 22:25:48.272069752 +0000
-+++ b/arch/um/Kconfig	2026-12-10 22:26:22.385012381 +0000
+--- a/arch/um/Kconfig	2026-12-11 15:53:38.769223726 +0000
++++ b/arch/um/Kconfig	2026-12-11 15:53:41.150656323 +0000
 @@ -89,6 +89,14 @@
  config UML_SUBARCH_SUPPORTS_SMP
  	bool
@@ -37,7 +37,7 @@ diff -Naur a/arch/um/Kconfig b/arch/um/Kconfig
  	default n
 diff -Naur a/arch/um/kernel/skas/stub_exe.c b/arch/um/kernel/skas/stub_exe.c
 --- a/arch/um/kernel/skas/stub_exe.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/kernel/skas/stub_exe.c	2026-12-10 22:26:22.385728680 +0000
++++ b/arch/um/kernel/skas/stub_exe.c	2026-12-11 15:53:41.151050303 +0000
 @@ -144,10 +144,11 @@
  				 (offsetof(struct seccomp_data, instruction_pointer))),
  
@@ -76,8 +76,8 @@ diff -Naur a/arch/um/kernel/skas/stub_exe.c b/arch/um/kernel/skas/stub_exe.c
  			/* [17] Not one of the permitted syscalls */
  			BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
 diff -Naur a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
---- a/arch/um/kernel/um_arch.c	2026-12-10 22:25:48.273266913 +0000
-+++ b/arch/um/kernel/um_arch.c	2026-12-10 22:26:22.386715509 +0000
+--- a/arch/um/kernel/um_arch.c	2026-12-11 15:53:39.518735708 +0000
++++ b/arch/um/kernel/um_arch.c	2026-12-11 15:22:31.910097621 +0000
 @@ -10,7 +10,9 @@
  #include <linux/ctype.h>
  #include <linux/module.h>
@@ -88,11 +88,10 @@ diff -Naur a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
  #include <linux/string.h>
  #include <linux/string_choices.h>
  #include <linux/utsname.h>
-@@ -544,3 +546,16 @@
- 
+@@ -550,3 +552,15 @@
  late_initcall(init_pm_wake_signal);
  #endif
-+
+ 
 +static int uml_syscall_tier_show(struct seq_file *m, void *v)
 +{
 +	seq_printf(m, "%s\n", uml_syscall_tier_name());
@@ -107,7 +106,7 @@ diff -Naur a/arch/um/kernel/um_arch.c b/arch/um/kernel/um_arch.c
 +late_initcall(uml_tier_proc_init);
 diff -Naur a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
 --- a/arch/um/os-Linux/skas/process.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/os-Linux/skas/process.c	2026-12-10 22:26:22.386492159 +0000
++++ b/arch/um/os-Linux/skas/process.c	2026-12-11 15:42:53.903589968 +0000
 @@ -17,6 +17,8 @@
  #include <sys/wait.h>
  #include <sys/stat.h>
@@ -117,7 +116,28 @@ diff -Naur a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
  #include <asm/unistd.h>
  #include <as-layout.h>
  #include <init.h>
-@@ -92,7 +94,7 @@
+@@ -28,6 +30,7 @@
+ #include <skas.h>
+ #include <sysdep/stub.h>
+ #include <sysdep/mcontext.h>
++#include <sysdep/tls.h>
+ #include <linux/futex.h>
+ #include <linux/threads.h>
+ #include <timetravel.h>
+@@ -82,6 +85,12 @@
+ 	R(ES);
+ 	R(GS);
+ 	R(ORIG_AX);
++#elif defined(__aarch64__)
++	R(BP);
++	R(SP);
++	R(PC);
++	R(PSTATE);
++	R(SYSCALL_NR);
+ #endif
+ 	}
+ 	return "";
+@@ -92,7 +101,7 @@
  	unsigned long regs[MAX_REG_NR];
  	int i;
  
@@ -126,7 +146,26 @@ diff -Naur a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
  		return -errno;
  
  	printk(UM_KERN_ERR "Stub registers -\n");
-@@ -666,7 +668,7 @@
+@@ -451,7 +460,7 @@
+ 
+ 	/* setup a temporary stack page */
+ 	stack = mmap(NULL, UM_KERN_PAGE_SIZE,
+-		     PROT_READ | PROT_WRITE | PROT_EXEC,
++		     PROT_READ | PROT_WRITE,
+ 		     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ 	if (stack == MAP_FAILED) {
+ 		err = -errno;
+@@ -638,6 +647,9 @@
+ 			regs->is_user = 1;
+ 
+ 			/* Fill in ORIG_RAX and extract fault information */
++#ifdef __aarch64__
++			regs->gp[HOST_ORIG_X0] = regs->gp[0];
++#endif
+ 			PT_SYSCALL_NR(regs->gp) = si->si_syscall;
+ 			if (sig == SIGSEGV) {
+ 				mcontext_t *mcontext = (void *)&proc_data->sigstack[proc_data->mctx_offset];
+@@ -666,22 +678,31 @@
  			 * fail.  In this case, there is nothing to do but
  			 * just kill the process.
  			 */
@@ -135,7 +174,17 @@ diff -Naur a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
  				printk(UM_KERN_ERR "%s - ptrace set regs failed, errno = %d\n",
  				       __func__, errno);
  				fatal_sigsegv();
-@@ -678,10 +680,13 @@
+ 			}
+ 
++#ifdef __aarch64__
++			{
++				user_desc_t tls_desc = { .tpidr_el0 = regs->tp_value };
++				os_set_thread_area(&tls_desc, pid);
++			}
++#endif
+ 			if (put_fp_registers(pid, regs->fp)) {
+ 				printk(UM_KERN_ERR "%s - ptrace set fp regs failed, errno = %d\n",
+ 				       __func__, errno);
  				fatal_sigsegv();
  			}
  
@@ -153,7 +202,7 @@ diff -Naur a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
  
  			if (ptrace(op, pid, 0, 0)) {
  				printk(UM_KERN_ERR "%s - ptrace continue failed, op = %d, errno = %d\n",
-@@ -697,12 +702,33 @@
+@@ -697,12 +718,45 @@
  			}
  
  			regs->is_user = 1;
@@ -165,9 +214,13 @@ diff -Naur a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
  				fatal_sigsegv();
  			}
  
-+			if (uml_syscall_tier == UML_TIER_PTRACE_SYSCALL &&
-+			    WIFSTOPPED(status) &&
++			if (WIFSTOPPED(status) &&
 +			    WSTOPSIG(status) == (SIGTRAP | 0x80)) {
++#ifdef __aarch64__
++				regs->gp[HOST_ORIG_X0] = regs->gp[0];
++				PT_SYSCALL_NR(regs->gp) = regs->gp[8];
++#endif
++			if (uml_syscall_tier == UML_TIER_PTRACE_SYSCALL) {
 +#ifdef __aarch64__
 +				int cancel_nr = -1;
 +				struct iovec cancel_iov = {
@@ -185,24 +238,62 @@ diff -Naur a/arch/um/os-Linux/skas/process.c b/arch/um/os-Linux/skas/process.c
 +							    WUNTRACED | __WALL));
 +				status = (SIGTRAP | 0x80) << 8 | 0x7f;
 +			}
++			}
 +
++#ifdef __aarch64__
++			{
++				user_desc_t tls_desc = { 0 };
++				if (os_get_thread_area(&tls_desc, pid) == 0)
++					regs->tp_value = tls_desc.tpidr_el0;
++			}
++#endif
  			if (get_fp_registers(pid, regs->fp)) {
  				printk(UM_KERN_ERR "%s -  get_fp_registers failed, errno = %d\n",
  				       __func__, errno);
+@@ -793,8 +847,12 @@
+ void new_thread(void *stack, jmp_buf *buf, void (*handler)(void))
+ {
+ 	(*buf)[0].JB_IP = (unsigned long) handler;
++#ifdef __aarch64__
++	(*buf)[0].JB_SP = ((unsigned long) stack + UM_THREAD_SIZE) & ~0xFUL;
++#else
+ 	(*buf)[0].JB_SP = (unsigned long) stack + UM_THREAD_SIZE -
+ 		sizeof(void *);
++#endif
+ }
+ 
+ #define INIT_JMP_NEW_THREAD 0
+@@ -834,8 +892,13 @@
+ 	switch (n) {
+ 	case INIT_JMP_NEW_THREAD:
+ 		(*switch_buf)[0].JB_IP = (unsigned long) uml_finishsetup;
++#ifdef __aarch64__
++		(*switch_buf)[0].JB_SP = ((unsigned long) stack +
++			UM_THREAD_SIZE) & ~0xFUL;
++#else
+ 		(*switch_buf)[0].JB_SP = (unsigned long) stack +
+ 			UM_THREAD_SIZE - sizeof(void *);
++#endif
+ 		break;
+ 	case INIT_JMP_CALLBACK:
+ 		(*cb_proc)(cb_arg);
 diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
 --- a/arch/um/os-Linux/start_up.c	2026-12-06 00:19:17.000000000 +0000
-+++ b/arch/um/os-Linux/start_up.c	2026-12-10 22:26:22.386064377 +0000
-@@ -18,6 +18,9 @@
++++ b/arch/um/os-Linux/start_up.c	2026-12-11 15:49:00.940597483 +0000
+@@ -18,7 +18,12 @@
  #include <sys/wait.h>
  #include <sys/time.h>
  #include <sys/resource.h>
 +#include <sys/uio.h>
 +#include <time.h>
 +#include <linux/elf.h>
++#if defined(__i386__) || defined(__x86_64__)
  #include <asm/ldt.h>
++#endif
  #include <asm/unistd.h>
  #include <init.h>
-@@ -140,16 +143,76 @@
+ #include <os.h>
+@@ -140,16 +145,76 @@
  	}
  }
  
@@ -238,12 +329,10 @@ diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
 +}
 +
 +static int __init probe_get_syscall_nr(int pid)
- {
--	int pid, n, status, count=0;
++{
 +#ifdef __aarch64__
 +	unsigned long regs[MAX_REG_NR];
- 
--	os_info("Checking syscall emulation for ptrace...");
++
 +	if (ptrace_getregs(pid, regs) < 0)
 +		return -1;
 +	return (int)regs[8];
@@ -267,9 +356,11 @@ diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
 +}
 +
 +static bool __init check_sysemu(void)
-+{
+ {
+-	int pid, n, status, count=0;
 +	int pid, n, status, count = 0;
-+
+ 
+-	os_info("Checking syscall emulation for ptrace...");
 +	os_info("Probing Tier 2 (PTRACE_SYSEMU)...");
  	pid = start_ptraced_child();
  
@@ -284,7 +375,7 @@ diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
  
  	while (1) {
  		count++;
-@@ -157,47 +220,37 @@
+@@ -157,47 +222,37 @@
  			goto fail;
  		CATCH_EINTR(n = waitpid(pid, &status, WUNTRACED));
  		if (n < 0)
@@ -345,7 +436,7 @@ diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
  	pid = start_ptraced_child();
  
  	if ((ptrace(PTRACE_SETOPTIONS, pid, 0,
-@@ -217,20 +270,23 @@
+@@ -217,20 +272,23 @@
  			fatal("check_ptrace : expected (SIGTRAP|0x80), "
  			       "got status = %d", status);
  
@@ -377,7 +468,28 @@ diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
  }
  
  extern unsigned long host_fp_size;
-@@ -421,7 +477,11 @@
+@@ -312,13 +370,15 @@
+ 				      MAP_SHARED | MAP_ANON, 0, 0);
+ 
+ 	/* Use the syscall data area as stack, we just need something */
+-	sp = (unsigned long)&seccomp_test_stub_data->syscall_data +
+-	     sizeof(seccomp_test_stub_data->syscall_data) -
+-	     sizeof(void *);
++	sp = ((unsigned long)&seccomp_test_stub_data->syscall_data +
++	      sizeof(seccomp_test_stub_data->syscall_data)) & ~0xFUL;
+ 	pid = clone(seccomp_helper, (void *)sp, CLONE_VFORK | CLONE_VM, NULL);
+ 
+-	if (pid < 0)
+-		fatal_perror("check_seccomp : clone failed");
++	if (pid < 0) {
++		os_info("unavailable (%s)\n", strerror(errno));
++		munmap(seccomp_test_stub_data, sizeof(*seccomp_test_stub_data));
++		return false;
++	}
+ 
+ 	CATCH_EINTR(n = waitpid(pid, &status, __WCLONE));
+ 	if (n < 0)
+@@ -421,7 +481,11 @@
  	}
  }
  
@@ -389,7 +501,7 @@ diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
  
  static int __init uml_seccomp_config(char *line, int *add)
  {
-@@ -462,6 +522,8 @@
+@@ -462,6 +526,8 @@
  
  void __init os_early_checks(void)
  {
@@ -398,7 +510,7 @@ diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
  	int pid;
  
  	/* Print out the core dump limits early */
-@@ -472,9 +534,17 @@
+@@ -472,9 +538,17 @@
  	 */
  	check_tmpexec();
  
@@ -416,7 +528,7 @@ diff -Naur a/arch/um/os-Linux/start_up.c b/arch/um/os-Linux/start_up.c
  			return;
  		}
  
-@@ -482,11 +552,25 @@
+@@ -482,11 +556,25 @@
  			fatal("SECCOMP userspace requested but not functional!\n");
  	}
  

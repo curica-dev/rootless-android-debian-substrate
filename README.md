@@ -239,6 +239,22 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -Ihost-c -Ihost-c/crypto \
 > [!NOTE]
 > Use `./build-kernel.sh --stub` and `./build-rootfs.sh --smoke-stage` for fast offline CI verification of packaging, ELF alignment, `dm-verity`, and `SUBPQC02` tampering gates. Use `./build-kernel.sh --full` and `./build-rootfs.sh` (without `--smoke-stage`) to produce a bootable real-device APK.
 
+### GitHub Actions Release Candidate Workflow
+
+[`.github/workflows/release-candidate.yml`](.github/workflows/release-candidate.yml) builds full real-device Release Candidates on `ubuntu-24.04` (host unit tests, full Linux `7.3.8` `ARCH=um SUBARCH=arm64` kernel via `./build-kernel.sh --full`, all 13 `aarch64` guest ELFs, full Debian `13.8` "Trixie" `arm64` SquashFS + `dm-verity` + `SUBPQC02` via `./build-rootfs.sh`, `16 KB`-aligned 3-key `v3.2` `mobile-debian.apk`, `substrate-qr.{png,json}`, and `SHA256SUMS`):
+
+- **Triggering a Release Candidate:**
+  - **Tag push:** Push any `v*` tag (e.g., `git tag v1.0.0-rc1 && git push origin v1.0.0-rc1`); tags containing `-rc`, `-alpha`, or `-beta` automatically mark the GitHub Release as `prerelease: true`.
+  - **Manual dispatch:** Run via the GitHub Actions UI or CLI:
+    ```bash
+    gh workflow run release-candidate.yml \
+      -f release_tag=v1.0.0-rc1 \
+      -f prerelease=true \
+      -f publish_release=true
+    ```
+- **Persistent OTA Signing Keys (`SUBSTRATE_SIGNING_KEYS_B64`):** Optionally set the `SUBSTRATE_SIGNING_KEYS_B64` repository secret to a Base64-encoded `.tar.gz` (or `.tar`) archive of `.toolchain/keys/` (`substrate_legacy_p384.p12`, `substrate_hybrid_p384.p12`, `substrate_hybrid_mldsa87.p12`, `mldsa87.{pk,sk}`, `slhdsa256s.{pk,sk}`) so successive RCs preserve signing key continuity across OTA updates. When unset, the workflow generates fresh ephemeral keys per run.
+- **Public HTTPS QR vs. Private Repository LAN HTTP QR:** When the repository is **public**, `substrate-qr.png` attached to the GitHub Release works directly during 6-tap provisioning over public HTTPS. When testing from a **private** repository, Android Managed Provisioning cannot authenticate to private release assets—download `mobile-debian.apk`, serve it over local Wi-Fi/hotspot HTTP (`python3 -m http.server 8080`), and regenerate a LAN QR with `./tools/gen_qr.sh --apk mobile-debian.apk --url http://<LAN-IP>:8080/mobile-debian.apk`.
+
 ---
 
 ## 7. 6-Tap QR Provisioning, On-Device CLI & Reversibility
@@ -249,7 +265,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -Ihost-c -Ihost-c/crypto \
    ```bash
    ./tools/gen_qr.sh --apk build/mobile-debian.apk --url https://your-host/mobile-debian.apk --out-dir build/qr
    ```
-   (Omitting `--url` defaults to `http://192.168.43.1:8080/mobile-debian.apk`; outputs `build/qr/substrate-qr.json` and `build/qr/substrate-qr.png`.)
+   (Omitting `--url` defaults to `http://192.168.43.1:8080/mobile-debian.apk`; outputs `build/qr/substrate-qr.json` and `build/qr/substrate-qr.png`. For GitHub Releases from a private repository, download `mobile-debian.apk` locally, serve it via HTTP on the same LAN, and regenerate the QR with `--url http://<LAN-IP>:8080/mobile-debian.apk`.)
 2. On a **factory-reset Android device** at the initial **Welcome** screen, **tap the screen 6 times** to launch Android Managed Provisioning.
 3. Connect to Wi-Fi and scan `build/qr/substrate-qr.png`. Android downloads `mobile-debian.apk`, verifies its SHA-256 checksum, enrolls `dev.substrate.debian/.engine.DpmAdmin` as Device Owner on headless User 0, and boots directly into the `#000000` OLED Frame-0 swirl and `debian-greeter`.
 

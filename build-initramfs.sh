@@ -167,6 +167,8 @@ else
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 struct verity_sb {
@@ -293,6 +295,19 @@ int main(int argc, char **argv) {
         perror("DM_DEV_SUSPEND");
         close(dmfd);
         return 1;
+    }
+
+    uint64_t kdev = io->dev;
+    unsigned int maj = (unsigned int)(((kdev >> 8) & 0xfffU) | ((kdev >> 32) & ~0xfffU));
+    unsigned int min = (unsigned int)((kdev & 0xffU) | ((kdev >> 12) & ~0xffU));
+    mkdir("/dev/mapper", 0755);
+    char node[160];
+    snprintf(node, sizeof(node), "/dev/mapper/%s", dm_name);
+    unlink(node);
+    if (mknod(node, S_IFBLK | 0600, makedev(maj, min)) != 0) {
+        char target[64];
+        snprintf(target, sizeof(target), "../dm-%u", min);
+        (void)symlink(target, node);
     }
 
     close(dmfd);

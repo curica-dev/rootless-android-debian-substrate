@@ -55,9 +55,11 @@ EOF
     touch "$STAGE/etc/ssl/openssl.cnf"
 else
     MM_MODE="fakeroot"
-    if grep -q "^$(id -un):" /etc/subuid 2>/dev/null && \
-       grep -q "^$(id -un):" /etc/subgid 2>/dev/null && \
-       unshare --user --map-root-user true >/dev/null 2>&1; then
+    if [ "$(id -u)" -eq 0 ]; then
+        MM_MODE="root"
+    elif grep -q "^$(id -un):" /etc/subuid 2>/dev/null && \
+         grep -q "^$(id -un):" /etc/subgid 2>/dev/null && \
+         unshare --user --map-root-user true >/dev/null 2>&1; then
         MM_MODE="unshare"
     else
         echo "[build-rootfs] /etc/subuid unpopulated or userns restricted; auto-selecting mmdebstrap --mode=fakeroot."

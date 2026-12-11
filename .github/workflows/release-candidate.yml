@@ -1,0 +1,541 @@
+name: Release Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag for the Release Candidate (e.g. v1.0.0-rc1)'
+        required: true
+        type: string
+        default: 'v1.0.0-rc1'
+      prerelease:
+        description: 'Mark GitHub Release as a prerelease'
+        required: true
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Publish or update GitHub Release with attached assets'
+        required: true
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - name: Resolve release parameters
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+            TAG_LOWER="${RELEASE_TAG,,}"
+            if [[ "$TAG_LOWER" == *-rc* || "$TAG_LOWER" == *-alpha* || "$TAG_LOWER" == *-beta* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+            PUBLISH_RELEASE="true"
+          else
+            RELEASE_TAG="${INPUT_TAG:-v1.0.0-rc1}"
+            PRERELEASE="${INPUT_PRERELEASE:-true}"
+            PUBLISH_RELEASE="${INPUT_PUBLISH:-true}"
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "FATAL: Invalid release_tag '$RELEASE_TAG' (must start with 'v' and contain no whitespace)" >&2
+            exit 1
+          fi
+
+          {
+            echo "release_tag=$RELEASE_TAG"
+            echo "prerelease=$PRERELEASE"
+            echo "publish_release=$PUBLISH_RELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "RELEASE_TAG=$RELEASE_TAG"
+            echo "IS_PRERELEASE=$PRERELEASE"
+            echo "PUBLISH_RELEASE=$PUBLISH_RELEASE"
+          } >> "$GITHUB_ENV"
+
+          echo "[meta] RELEASE_TAG=$RELEASE_TAG IS_PRERELEASE=$PRERELEASE PUBLISH_RELEASE=$PUBLISH_RELEASE"
+
+      - name: Install Ubuntu 24.04 host packages and enable qemu-aarch64 binfmt_misc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            flex bison bc libelf-dev libssl-dev zstd minisign mmdebstrap uidmap fakeroot \
+            squashfs-tools cryptsetup-bin qrencode qemu-user-static binfmt-support \
+            pkg-config libfuse3-dev libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev \
+            libspa-0.2-dev libpipewire-0.3-dev llvm lld \
+            debian-archive-keyring meson ninja-build wayland-protocols libwayland-dev \
+            curl jq unzip xz-utils patch cpio
+
+          # Ubuntu 24.04 (noble) does not ship libgtk4-layer-shell-dev in apt; build v1.3.0 if absent
+          if apt-cache show libgtk4-layer-shell-dev >/dev/null 2>&1; then
+            sudo apt-get install -y libgtk4-layer-shell-dev
+          elif ! pkg-config --exists gtk4-layer-shell-0; then
+            echo "[setup] Building gtk4-layer-shell v1.3.0 from source for Ubuntu 24.04..."
+            rm -rf /tmp/gtk4-layer-shell-src /tmp/gtk4-layer-shell-build
+            mkdir -p /tmp/gtk4-layer-shell-src
+            curl -fsSL --retry 3 \
+              https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/v1.3.0.tar.gz \
+              | tar -xz -C /tmp/gtk4-layer-shell-src --strip-components=1
+            meson setup /tmp/gtk4-layer-shell-build /tmp/gtk4-layer-shell-src \
+              --prefix=/usr --libdir=lib/x86_64-linux-gnu \
+              -Ddocs=false -Dtests=false -Dexamples=false -Dintrospection=false -Dvapi=false
+            ninja -C /tmp/gtk4-layer-shell-build
+            sudo ninja -C /tmp/gtk4-layer-shell-build install
+            sudo ldconfig
+            rm -rf /tmp/gtk4-layer-shell-src /tmp/gtk4-layer-shell-build
+          fi
+          pkg-config --exists gtk4-layer-shell-0
+
+          # Ensure /usr/share/keyrings/debian-archive-keyring.gpg includes Debian 13 (trixie) keys
+          if ! gpg --show-keys /usr/share/keyrings/debian-archive-keyring.gpg 2>/dev/null | grep -qi "trixie"; then
+            echo "[setup] Refreshing debian-archive-keyring from Debian bookworm (verified by Ubuntu's bookworm key)..."
+            TMP_KR="$(mktemp -d /tmp/deb-keyring.XXXXXX)"
+            mkdir -p "$TMP_KR/lists/partial" "$TMP_KR/cache/archives/partial"
+            touch "$TMP_KR/status"
+            cat << 'EOF' > "$TMP_KR/sources.list"
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian bookworm main
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian bookworm-updates main
+          EOF
+            apt-get \
+              -o Dir::Etc::sourcelist="$TMP_KR/sources.list" \
+              -o Dir::Etc::sourceparts="-" \
+              -o Dir::State::lists="$TMP_KR/lists" \
+              -o Dir::State::status="$TMP_KR/status" \
+              -o Dir::Cache="$TMP_KR/cache" \
+              -o Dir::Cache::archives="$TMP_KR/cache/archives" \
+              update
+            (
+              cd "$TMP_KR"
+              apt-get \
+                -o Dir::Etc::sourcelist="$TMP_KR/sources.list" \
+                -o Dir::Etc::sourceparts="-" \
+                -o Dir::State::lists="$TMP_KR/lists" \
+                -o Dir::State::status="$TMP_KR/status" \
+                -o Dir::Cache="$TMP_KR/cache" \
+                -o Dir::Cache::archives="$TMP_KR/cache/archives" \
+                download debian-archive-keyring
+            )
+            sudo dpkg -i "$TMP_KR"/debian-archive-keyring_*.deb
+            rm -rf "$TMP_KR"
+          fi
+          gpg --show-keys /usr/share/keyrings/debian-archive-keyring.gpg | grep -qi "trixie"
+
+          # Verify qemu-aarch64 binfmt_misc registration
+          sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+          sudo systemctl restart systemd-binfmt 2>/dev/null || true
+          sudo update-binfmts --enable qemu-aarch64 2>/dev/null || true
+          if [ ! -f /proc/sys/fs/binfmt_misc/qemu-aarch64 ] && [ -f /usr/lib/binfmt.d/qemu-aarch64.conf ]; then
+            sudo /lib/systemd/systemd-binfmt /usr/lib/binfmt.d/qemu-aarch64.conf || true
+          fi
+          if [ ! -f /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || ! grep -q '^enabled' /proc/sys/fs/binfmt_misc/qemu-aarch64; then
+            echo "FATAL: /proc/sys/fs/binfmt_misc/qemu-aarch64 is not enabled" >&2
+            exit 1
+          fi
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+          # Configure user namespaces & subuid/subgid for rootless mmdebstrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          CUR_USER="$(id -un)"
+          if ! grep -q "^${CUR_USER}:" /etc/subuid 2>/dev/null; then
+            sudo usermod --add-subuids 300000-365535 "$CUR_USER" || printf '%s:300000:65536\n' "$CUR_USER" | sudo tee -a /etc/subuid >/dev/null
+          fi
+          if ! grep -q "^${CUR_USER}:" /etc/subgid 2>/dev/null; then
+            sudo usermod --add-subgids 300000-365535 "$CUR_USER" || printf '%s:300000:65536\n' "$CUR_USER" | sudo tee -a /etc/subgid >/dev/null
+          fi
+          if ! grep -q "^root:" /etc/subuid 2>/dev/null; then
+            printf 'root:400000:65536\n' | sudo tee -a /etc/subuid >/dev/null
+          fi
+          if ! grep -q "^root:" /etc/subgid 2>/dev/null; then
+            printf 'root:400000:65536\n' | sudo tee -a /etc/subgid >/dev/null
+          fi
+
+      - name: Bootstrap micro-toolchain
+        run: ./bootstrap.sh
+
+      - name: Compile pqc_sign_verity and prepare signing keys
+        env:
+          SUBSTRATE_SIGNING_KEYS_B64: ${{ secrets.SUBSTRATE_SIGNING_KEYS_B64 }}
+        run: |
+          mkdir -p build/host-tools .toolchain/keys
+          cc -std=c11 -O2 -Wall -Wextra -Werror \
+            -Ihost-c -Ihost-c/crypto \
+            tools/pqc_sign_verity.c host-c/crypto/*.c host-c/crypto/slhdsa-c/*.c \
+            -o build/host-tools/pqc_sign_verity
+
+          if [ -n "${SUBSTRATE_SIGNING_KEYS_B64:-}" ]; then
+            echo "[keys] Decoding SUBSTRATE_SIGNING_KEYS_B64 archive into .toolchain/keys/..."
+            TMP_KEYS="$(mktemp -d /tmp/substrate-keys.XXXXXX)"
+            trap 'rm -rf "$TMP_KEYS"' EXIT
+            printf '%s' "$SUBSTRATE_SIGNING_KEYS_B64" | tr -d '[:space:]' | base64 -d > "$TMP_KEYS/keys.tar.archive"
+            mkdir -p "$TMP_KEYS/extracted"
+            tar -xaf "$TMP_KEYS/keys.tar.archive" -C "$TMP_KEYS/extracted"
+            while IFS= read -r -d '' kf; do
+              bn="$(basename "$kf")"
+              case "$bn" in
+                *.p12|*.pk|*.sk)
+                  cp -f "$kf" ".toolchain/keys/$bn"
+                  ;;
+              esac
+            done < <(find "$TMP_KEYS/extracted" -type f -print0)
+            chmod 0600 .toolchain/keys/*.sk .toolchain/keys/*.p12 2>/dev/null || true
+          fi
+
+          if [ ! -f .toolchain/keys/mldsa87.pk ] || [ ! -f .toolchain/keys/mldsa87.sk ] || \
+             [ ! -f .toolchain/keys/slhdsa256s.pk ] || [ ! -f .toolchain/keys/slhdsa256s.sk ]; then
+            echo "[keys] Generating fresh PQC verity keys (mldsa87, slhdsa256s)..."
+            ./build/host-tools/pqc_sign_verity --keygen \
+              --mldsa-pk .toolchain/keys/mldsa87.pk \
+              --mldsa-sk .toolchain/keys/mldsa87.sk \
+              --slhdsa-pk .toolchain/keys/slhdsa256s.pk \
+              --slhdsa-sk .toolchain/keys/slhdsa256s.sk
+          fi
+
+          for req in \
+            .toolchain/keys/substrate_legacy_p384.p12 \
+            .toolchain/keys/substrate_hybrid_p384.p12 \
+            .toolchain/keys/substrate_hybrid_mldsa87.p12 \
+            .toolchain/keys/mldsa87.pk \
+            .toolchain/keys/mldsa87.sk \
+            .toolchain/keys/slhdsa256s.pk \
+            .toolchain/keys/slhdsa256s.sk; do
+            [ -s "$req" ] || { echo "FATAL: Missing signing key $req" >&2; exit 1; }
+          done
+
+          [ "$(stat -c '%s' .toolchain/keys/mldsa87.pk)" -eq 2592 ]
+          [ "$(stat -c '%s' .toolchain/keys/mldsa87.sk)" -eq 4896 ]
+          [ "$(stat -c '%s' .toolchain/keys/slhdsa256s.pk)" -eq 64 ]
+          [ "$(stat -c '%s' .toolchain/keys/slhdsa256s.sk)" -eq 128 ]
+
+      - name: Run unit tests (Python, Host C, Guest Core, Java SPAKE2)
+        run: |
+          mkdir -p build/host-c build/guest-core build/java-tests
+
+          python3 tests/test_toolchain_and_packer.py
+
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -DSYMBIOTE_NO_START \
+            -Ihost-c -Ihost-c/crypto \
+            tests/test_pqc_and_hostc.c \
+            host-c/pqc_verify_seal.c \
+            host-c/splash_wayland_bridge.c \
+            host-c/aaudio_ring_bridge.c \
+            host-c/native_runner_hostd.c \
+            host-c/libsymbiote_loader.c \
+            host-c/crypto/*.c \
+            host-c/crypto/slhdsa-c/*.c \
+            -ldl -lm \
+            -o build/host-c/test_pqc_and_hostc
+          ./build/host-c/test_pqc_and_hostc
+
+          SPA_CFLAGS="$(pkg-config --cflags libspa-0.2)"
+          # shellcheck disable=SC2086
+          cc -std=c11 -O2 -Wno-format-truncation -pthread $SPA_CFLAGS \
+            tests/test_guest_core.c \
+            -ldl -lm \
+            -o build/guest-core/test_guest_core
+          ./build/guest-core/test_guest_core
+
+          javac --release 17 -cp .toolchain/jars/android-37-hidden.jar \
+            -d build/java-tests \
+            host-java/dev/substrate/debian/SubstrateApp.java \
+            host-java/dev/substrate/debian/bus/*.java \
+            host-java/dev/substrate/debian/engine/*.java \
+            host-java/dev/substrate/debian/ui/*.java \
+            tests/test_java_crypto_and_spake2.java
+          java -cp "build/java-tests:.toolchain/jars/android-37-hidden.jar" test_java_crypto_and_spake2
+
+      - name: Build static aarch64 initramfs
+        run: |
+          ./build-initramfs.sh
+          [ -s build/initramfs/initramfs.cpio.zst ]
+
+      - name: Verify patches and build FULL Linux 7.3.8 arm64/um kernel
+        run: |
+          ./build-kernel.sh --verify-patches
+          ./build-kernel.sh --full
+          python3 tools/verify_elf_tls64.py build/kernel/libuml_kernel.so
+
+          KERNEL_BYTES="$(stat -c '%s' build/kernel/libuml_kernel.so)"
+          echo "[kernel] libuml_kernel.so size: ${KERNEL_BYTES} bytes"
+          if [ "$KERNEL_BYTES" -le 1000000 ]; then
+            echo "FATAL: build/kernel/libuml_kernel.so is too small (${KERNEL_BYTES} bytes); expected full kernel > 1000000 bytes." >&2
+            exit 1
+          fi
+
+          readelf -h build/kernel/libuml_kernel.so | grep -q "AArch64"
+          if readelf -lW build/kernel/libuml_kernel.so | grep -q "INTERP"; then
+            echo "FATAL: build/kernel/libuml_kernel.so unexpectedly contains PT_INTERP" >&2
+            exit 1
+          fi
+
+          qemu-aarch64-static build/kernel/libuml_kernel.so --version
+
+          # Reclaim kernel intermediate build tree before Debian Trixie rootfs assembly
+          rm -rf build/kernel/linux-*-build /tmp/linux-*-src
+
+      - name: Cross-compile all 13 aarch64 guest binaries
+        run: |
+          mkdir -p build/guest
+          ZIG=".toolchain/bin/zig"
+          SPA_CFLAGS="$(pkg-config --cflags libspa-0.2)"
+
+          "$ZIG" cc -target aarch64-linux-musl -static -std=c11 -O2 -pthread \
+            guest/sbin/substrate_initd.c -o build/guest/substrate-initd
+          "$ZIG" cc -target aarch64-linux-musl -static -std=c11 -O2 -pthread \
+            guest/fuse/android_bridge_fs.c -o build/guest/android-bridge-fs
+          "$ZIG" cc -target aarch64-linux-musl -static -std=c11 -O2 \
+            guest/cli/native_run.c -o build/guest/native-run
+          "$ZIG" cc -target aarch64-linux-musl -static -std=c11 -O2 \
+            guest/cli/apk_run.c -o build/guest/apk-run
+          "$ZIG" cc -target aarch64-linux-musl -static -std=c11 -O2 \
+            guest/cli/app_kill.c -o build/guest/app-kill
+          # shellcheck disable=SC2086
+          "$ZIG" cc -target aarch64-linux-gnu -shared -fPIC -std=c11 -O2 $SPA_CFLAGS \
+            -Wl,-soname,libspa-substrate-aaudio.so \
+            guest/audio/libspa_substrate_aaudio.c -lm \
+            -o build/guest/libspa-substrate-aaudio.so
+          "$ZIG" cc -target aarch64-linux-gnu -shared -fPIC -std=c11 -O2 \
+            -Wl,-soname,libguest_vfs.so \
+            guest/runner/libguest_vfs.c -ldl \
+            -o build/guest/libguest_vfs.so
+
+          ./guest/build-guest-desktop.sh
+
+          for bin in \
+            substrate-initd \
+            android-bridge-fs \
+            native-run \
+            apk-run \
+            app-kill \
+            libspa-substrate-aaudio.so \
+            libguest_vfs.so \
+            debian-greeter \
+            workstation-shell \
+            android-window-host \
+            workstation-calls \
+            workstation-settings \
+            workstation-store; do
+            [ -x "build/guest/$bin" ] || { echo "FATAL: Missing build/guest/$bin" >&2; exit 1; }
+            readelf -h "build/guest/$bin" | grep -q "AArch64" || { echo "FATAL: Not AArch64: build/guest/$bin" >&2; exit 1; }
+          done
+
+      - name: Build and verify FULL Debian 13.8 Trixie arm64 SquashFS, dm-verity, and SUBPQC02
+        run: |
+          sudo env "PATH=$PATH" ./build-rootfs.sh
+          sudo chown -R "$(id -u):$(id -g)" build/rootfs
+
+          # Verify real Debian 13 Trixie os-release inside stage-trixie
+          cat build/rootfs/stage-trixie/etc/os-release
+          grep -q 'VERSION_ID="13"' build/rootfs/stage-trixie/etc/os-release
+          grep -qi 'trixie' build/rootfs/stage-trixie/etc/os-release
+
+          # Verify ELF aarch64 dynamic library resolution and execution of workstation-shell via qemu-aarch64-static
+          LD_SO="$(find build/rootfs/stage-trixie -type f -name 'ld-linux-aarch64.so.1' | head -n1)"
+          [ -n "$LD_SO" ] || { echo "FATAL: Missing aarch64 dynamic linker inside stage-trixie" >&2; exit 1; }
+          LD_LIST_OUT="$(qemu-aarch64-static -L build/rootfs/stage-trixie "$LD_SO" --list build/rootfs/stage-trixie/usr/bin/workstation-shell)"
+          printf '%s\n' "$LD_LIST_OUT"
+          if printf '%s\n' "$LD_LIST_OUT" | grep -q "not found"; then
+            echo "FATAL: Unresolved shared library in workstation-shell inside Debian Trixie rootfs" >&2
+            exit 1
+          fi
+          qemu-aarch64-static -L build/rootfs/stage-trixie build/rootfs/stage-trixie/usr/bin/workstation-shell --help
+
+          # Verify multi-MB SquashFS size (> 50 MB)
+          SQSH_BYTES="$(stat -c '%s' build/rootfs/base-debian.sqsh)"
+          echo "[rootfs] base-debian.sqsh size: ${SQSH_BYTES} bytes"
+          if [ "$SQSH_BYTES" -le 52428800 ]; then
+            echo "FATAL: base-debian.sqsh is too small (${SQSH_BYTES} bytes); expected full Debian rootfs > 50 MB." >&2
+            exit 1
+          fi
+
+          # Cleanly verify dm-verity Merkle tree and SUBPQC02 dual signatures
+          read -r DATA_OFF DM_ROOT_HEX < <(python3 - build/rootfs/base-debian.subpqc02 <<'PY'
+          import struct, sys
+          with open(sys.argv[1], "rb") as f:
+              d = f.read(64)
+          _, data_bytes, hash_off = struct.unpack_from("<QQQ", d, 8)
+          assert data_bytes == hash_off and (data_bytes % 4096) == 0
+          print(hash_off, d[32:64].hex())
+          PY
+          )
+          veritysetup verify --hash-offset="$DATA_OFF" build/rootfs/base-debian.sqsh build/rootfs/base-debian.sqsh "$DM_ROOT_HEX"
+          ./build/host-tools/pqc_sign_verity --verify \
+            --manifest build/rootfs/base-debian.subpqc02 \
+            --initramfs build/initramfs/initramfs.cpio.zst \
+            --sqsh build/rootfs/base-debian.sqsh \
+            --mldsa-pk .toolchain/keys/mldsa87.pk \
+            --slhdsa-pk .toolchain/keys/slhdsa256s.pk
+
+          # Reclaim rootfs staging directory before APK packaging
+          rm -rf build/rootfs/stage-trixie
+
+      - name: Package, 16 KB align, and 3-key v3.2 sign mobile-debian.apk
+        run: |
+          mkdir -p build/release
+          ./build-apk.sh --out build/release/mobile-debian.apk
+          java -Xmx2g -cp ".toolchain/jars/apksig.jar:build/apk/signer-classes" SignApkHybrid --verify build/release/mobile-debian.apk
+          .toolchain/bin/zipalign -c -P 16 -v 4 build/release/mobile-debian.apk
+
+          APK_BYTES="$(stat -c '%s' build/release/mobile-debian.apk)"
+          echo "[apk] build/release/mobile-debian.apk size: ${APK_BYTES} bytes"
+          if [ "$APK_BYTES" -le 52428800 ]; then
+            echo "FATAL: mobile-debian.apk is too small (${APK_BYTES} bytes); expected full RC APK > 50 MB." >&2
+            exit 1
+          fi
+          python3 - build/release/mobile-debian.apk <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              infos = {i.filename: i.file_size for i in zf.infolist()}
+          for req in (
+              "lib/arm64-v8a/libsubstrate_jni.so",
+              "lib/arm64-v8a/libsymbiote_loader.so",
+              "lib/arm64-v8a/libuml_kernel.so",
+              "assets/initramfs.cpio.zst",
+              "assets/base-debian.sqsh",
+              "assets/base-debian.subpqc02",
+              "assets/mldsa87.pk",
+              "assets/slhdsa256s.pk",
+          ):
+              assert req in infos, f"Missing APK entry: {req}"
+          assert infos["lib/arm64-v8a/libuml_kernel.so"] > 1_000_000, "APK libuml_kernel.so too small"
+          assert infos["assets/base-debian.sqsh"] > 52_428_800, "APK base-debian.sqsh too small"
+          print("[apk] Verified full kernel + full Debian 13.8 rootfs entries inside mobile-debian.apk")
+          PY
+
+      - name: Generate Device Owner QR payload and SHA256SUMS
+        run: |
+          ./tools/gen_qr.sh \
+            --apk build/release/mobile-debian.apk \
+            --url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/mobile-debian.apk" \
+            --out-dir build/release
+          (
+            cd build/release
+            sha256sum mobile-debian.apk substrate-qr.json substrate-qr.png > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          cat build/release/SHA256SUMS
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: substrate-rc-${{ steps.meta.outputs.release_tag }}
+          path: |
+            build/release/mobile-debian.apk
+            build/release/substrate-qr.png
+            build/release/substrate-qr.json
+            build/release/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: env.PUBLISH_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          export APK_BYTES="$(stat -c '%s' build/release/mobile-debian.apk)"
+          export KERNEL_BYTES="$(stat -c '%s' build/kernel/libuml_kernel.so)"
+          export SQSH_BYTES="$(stat -c '%s' build/rootfs/base-debian.sqsh)"
+
+          python3 - <<'PY'
+          import os, textwrap
+          with open("build/release/SHA256SUMS", "r", encoding="utf-8") as f:
+              sums = f.read().strip()
+          template = textwrap.dedent("""\
+              # SUBSTRATE-MD-1.0 (__RELEASE_TAG__)
+
+              Zero-root userspace substrate that transforms locked-bootloader `aarch64` Android smartphones (Android 9.0 Pie API 28 through Android 17 QPR2 API 37.2) into native **Mobile Debian 13.8 ("Trixie" `arm64`)** workstations immediately after a factory reset and 6-tap Welcome screen QR scan.
+
+              ## Artifact Contents
+              - **`mobile-debian.apk`** (`__APK_BYTES__` bytes): Single Device Owner APK (`dev.substrate.debian`), `16 KB` page-aligned (`zipalign -c -P 16 -v 4`, `PT_LOAD=16KB`, `PT_TLS/RELRO>=64B`), and 3-key signed (`v2` + `v3` + `v3.1` + Android 17 hybrid `v3.2` `0x70e1c89f` with `ML-DSA-87` + `SHA384withECDSA`).
+              - **Full Linux `7.3.8` `ARCH=um SUBARCH=arm64` Kernel** (`libuml_kernel.so`, `__KERNEL_BYTES__` bytes): Static `aarch64-linux-musl` User-Mode Linux kernel with 2–4 vCPU SMP, ADPF vCPU 0 RT shield, 3-tier `seccomp`/`ptrace` probe, ARMv9 PAC/SVE signal frames, and `memfd` page reporting.
+              - **Full Debian `13.8` ("Trixie" `arm64`) RootFS** (`base-debian.sqsh`, `__SQSH_BYTES__` bytes): Rootless `mmdebstrap` `arm64` image with `Phoc` Pure-Wayland (`xwayland = false`), GTK4/Libadwaita desktop suite, PipeWire `1.4.2` <-> `AAudio`, `io_uring` 11-domain `/android` FUSE3 bridge, `dm-verity` SHA-256 Merkle tree, and `SUBPQC02` (`ML-DSA-87` + `SLH-DSA-SHAKE-256s`) verified boot manifest.
+              - **`substrate-qr.png` & `substrate-qr.json`**: 6-tap Android Managed Provisioning QR code and payload pointing to this release's `mobile-debian.apk` with matching URL-safe Base64 SHA-256 checksum.
+              - **`SHA256SUMS`**:
+              ```text
+              __SUMS__
+              ```
+
+              ## 6-Tap Welcome QR Onboarding
+              1. Perform a **Factory Data Reset** on the target `aarch64` Android device and stop on the initial **Welcome** screen.
+              2. **Tap the Welcome screen 6 times** to start Android Managed Provisioning, then connect to Wi-Fi.
+              3. **Public vs. Private Repository QR:**
+                 - **Public repository:** Scan **`substrate-qr.png`** directly from this release — Android downloads `mobile-debian.apk` over public HTTPS and verifies its `SHA-256` checksum.
+                 - **Private repository:** Android Managed Provisioning cannot authenticate to private GitHub Release URLs. Download `mobile-debian.apk` to a host on the same Wi-Fi/hotspot LAN, serve it over HTTP (e.g. `python3 -m http.server 8080`), and generate a LAN QR code before scanning:
+                   ```bash
+                   ./tools/gen_qr.sh --apk mobile-debian.apk --url http://<LAN-IP>:8080/mobile-debian.apk
+                   ```
+
+              ## Hardware Emergency Chords & 1-Click Restore Stock Android
+              - **`Power + Volume Up` (`1.5 s`):** Instant zero-fault leaf `cgroup.kill` (`KILL_FOCUSED`) against the active foreground guest app scope.
+              - **`Volume Up + Volume Down` (`4.0 s`):** Releases `LockTask` and opens the **Substrate Host Emergency Recovery** overlay (`Resume Workstation LockTask`, `Force Reboot Mobile Debian`, `Reconnect UID 2000 Bridge`, or **`1-Click Restore Stock Android`**).
+              - **`Volume Down` (single press during boot):** Toggles the live `[  OK  ]` diagnostic boot console over the `#000000` OLED Frame-0 splash.
+              - **1-Click Restore Stock Android:** Available via `Workstation Settings -> Governor, UID 2000 & OEM -> 1-Click Restore Stock Android`, the `4.0 s` `Volume Up + Volume Down` Recovery overlay, or writing `"confirm"` to `/android/system/oem/restore` — replays `oem_takeover_journal.json`, unhides quarantined OEM apps, restores the stock launcher/status bar/keyguard, and calls `clearDeviceOwnerApp()`.
+          """)
+          notes = (
+              template
+              .replace("__RELEASE_TAG__", os.environ["RELEASE_TAG"])
+              .replace("__APK_BYTES__", os.environ["APK_BYTES"])
+              .replace("__KERNEL_BYTES__", os.environ["KERNEL_BYTES"])
+              .replace("__SQSH_BYTES__", os.environ["SQSH_BYTES"])
+              .replace("__SUMS__", sums)
+          )
+          with open("build/release/RELEASE_NOTES.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+          PY
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              build/release/mobile-debian.apk \
+              build/release/substrate-qr.png \
+              build/release/substrate-qr.json \
+              build/release/SHA256SUMS \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "SUBSTRATE-MD-1.0 (${RELEASE_TAG})" \
+              --notes-file build/release/RELEASE_NOTES.md \
+              --prerelease="$IS_PRERELEASE"
+          else
+            CREATE_ARGS=(
+              --title "SUBSTRATE-MD-1.0 (${RELEASE_TAG})"
+              --notes-file build/release/RELEASE_NOTES.md
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if ! git rev-parse "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 && \
+               ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              CREATE_ARGS+=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$RELEASE_TAG" \
+              build/release/mobile-debian.apk \
+              build/release/substrate-qr.png \
+              build/release/substrate-qr.json \
+              build/release/SHA256SUMS \
+              "${CREATE_ARGS[@]}"
+          fi

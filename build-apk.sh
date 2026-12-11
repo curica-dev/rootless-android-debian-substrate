@@ -228,7 +228,7 @@ while IFS= read -r f; do
     CLASS_FILES+=("$f")
 done < <(find "$CLASSES_DIR" -name '*.class' | sort)
 
-java -cp "$TC/jars/r8.jar" com.android.tools.r8.R8 \
+java -Xmx2g -cp "$TC/jars/r8.jar" com.android.tools.r8.R8 \
     --release \
     --min-api "$MIN_SDK" \
     --lib "$TC/jars/android-37-hidden.jar" \
@@ -251,7 +251,7 @@ python3 "$ROOT_DIR/tools/pack_align16.py" "${PACK_ARGS[@]}"
 
 echo "[build-apk] 6/7 Signing 3-key v2 + v3 + v3.1 + Android 17 v3.2 (0x70e1c89f)..."
 javac --release 24 -cp "$TC/jars/apksig.jar" -d "$SIGNER_CLASSES" "$ROOT_DIR/tools/SignApkHybrid.java"
-java -cp "$TC/jars/apksig.jar:$SIGNER_CLASSES" SignApkHybrid \
+java -Xmx2g -cp "$TC/jars/apksig.jar:$SIGNER_CLASSES" SignApkHybrid \
     --in "$APK_BUILD/unsigned.apk" \
     --out "$OUT_APK" \
     --legacy-ks "$ROOT_DIR/$LEGACY_KS" \
@@ -259,7 +259,7 @@ java -cp "$TC/jars/apksig.jar:$SIGNER_CLASSES" SignApkHybrid \
     --hybrid-pqc-ks "$ROOT_DIR/$HYBRID_PQC_KS"
 
 echo "[build-apk] 7/7 Verifying signatures and zipalign -c -P 16 -v 4..."
-java -cp "$TC/jars/apksig.jar:$SIGNER_CLASSES" SignApkHybrid --verify "$OUT_APK"
+java -Xmx2g -cp "$TC/jars/apksig.jar:$SIGNER_CLASSES" SignApkHybrid --verify "$OUT_APK"
 "$TC/bin/zipalign" -c -P 16 -v 4 "$OUT_APK"
 
 echo "[build-apk] SUCCESS: $OUT_APK ($(stat -c '%s' "$OUT_APK") bytes)"
